@@ -2,7 +2,7 @@
 # Incluses par requirements.txt (venv, image Docker) ; installées seules par la CI de l'assistant (.github/workflows/rag.yml).
 # PyMuPDF est sous licence AGPL-3.0 : compatible tant que le dépôt reste public.
 chromadb>=1.5.9
-pymupdf>=2.1
+pymupdf>=2.2
 rank-bm25>=0.2.2
 # Repli local sans clé (modèle téléchargé au premier usage dans rag/index/models)
 fastembed>=0.9.1
