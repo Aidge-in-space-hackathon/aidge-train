@@ -39,5 +39,5 @@ pytest>=9.2.0
 -r rag/requirements.txt
 
 # Notebooks
-jupyterlab>=4.6.6
+jupyterlab>=4.6.7
 ipykernel>=7.4.0
