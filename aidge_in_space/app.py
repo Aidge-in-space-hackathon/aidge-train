@@ -19,7 +19,7 @@ import pandas as pd
 from matplotlib.figure import Figure
 from PIL import Image
 
-from . import backends, bench, config, profiling, ui_assistant, ui_optim, ui_style, ui_training
+from . import backends, bench, config, profiling, proof, ui_assistant, ui_optim, ui_style, ui_training
 from .codecs import LearnedCodec, all_codecs, closest_level, discover, get
 from .images import MODE_LABELS, convert, datasets, download_kodak, load_image
 from .metrics import MS_SSIM_MIN_SIDE
@@ -336,6 +336,35 @@ def run_benchmark(dataset, n_images, mode, keys, points, backend, real_rate, nam
     return (status, gr.update(choices=bench.list_runs(), value=selected)) + show_runs(selected, ref, metric)
 
 
+def run_proof_preset(mode, floor, ref, metric, progress=gr.Progress()):
+    """! @brief Préréglage « Preuve de compression » : jeux lunaire et Kodak, tous les codecs, débit réel.
+
+    @param mode      @c "gris" ou @c "rgb".
+    @param floor     Plancher de qualité (PSNR, dB).
+    @param ref       Courbe de référence du BD-rate.
+    @param metric    Qualité du BD-rate.
+    @param progress  Barre de progression Gradio.
+    @return Statut, mise à jour de la liste des campagnes, sorties de show_runs() puis tableau de la preuve.
+    @throws gr.Error si aucun jeu d'images ou aucun codec n'est disponible.
+    """
+    available = datasets()
+    names = proof.pick_datasets(list(available))
+    keys = proof.proof_codec_keys(mode)
+    t0 = time.time()
+    try:
+        campaigns, table, errors = proof.run_proof(available, names, mode, keys, floor or proof.QUALITY_FLOOR_DB,
+                                                   progress=lambda f, d: progress(f, desc=d))
+    except ValueError as e:
+        raise gr.Error(f"Preuve impossible : {e}.")
+    status = (f"Preuve de compression : {len(campaigns)} campagne(s) ({', '.join(campaigns)}), "
+              f"{len(keys)} codecs, débit réel, en {time.time() - t0:.0f} s. Plancher de qualité : "
+              f"{floor or proof.QUALITY_FLOOR_DB:g} dB.")
+    if errors:
+        status += f"\n\nErreurs ({len(errors)}) :\n" + "\n".join(f"- {e}" for e in errors[:10])
+    return (status, gr.update(choices=bench.list_runs(), value=campaigns)) + show_runs(campaigns, ref, metric) \
+        + (_round(table, 3),)
+
+
 def show_runs(names, ref, metric):
     """! @brief Affiche une ou plusieurs campagnes enregistrées.
 
@@ -351,7 +380,7 @@ def show_runs(names, ref, metric):
     if ref not in curves:
         ref = next((c for c in curves if c.startswith("JPEG")), curves[0] if curves else None)
     bd = bench.bd_table(agg, ref, metric) if ref else pd.DataFrame()
-    cols = ["courbe", "niveau_label", "images", "bpp", "psnr", "ms_ssim", "t_encodage_ms", "t_analyse_ms",
+    cols = ["courbe", "niveau_label", "images", "bpp", "taux", "psnr", "ms_ssim", "t_encodage_ms", "t_analyse_ms",
             "t_decodage_ms"]
     table = agg[cols] if not agg.empty else agg
     return (bench.rd_figure(agg, "psnr"), bench.rd_figure(agg, "ms_ssim_db"), bench.time_figure(agg),
@@ -688,6 +717,10 @@ def build(host=None):
                             b_dataset = gr.Dropdown(ds, value=ds0, label="Jeu d'images")
                             b_n = gr.Slider(1, step=1, label="Nombre d'images", **image_count_slider(len(imgs0)))
                         b_go = gr.Button("Lancer la campagne", variant="primary", elem_classes="main-action")
+                        b_proof = gr.Button("Preuve de compression")
+                        ui_style.hint("**Preuve de compression** : un clic mesure tous les codecs disponibles sur le "
+                                      "jeu lunaire puis sur Kodak, en débit réel, et compare au JPEG 2000 et au modèle "
+                                      "pré-entraîné de même famille.")
                         b_status = gr.Markdown()
                         with gr.Accordion("Options", open=False):
                             b_points = gr.Slider(2, 12, value=6, step=1, label="Points par courbe",
@@ -698,6 +731,9 @@ def build(host=None):
                                                     "sur PC.")
                             b_real = gr.Checkbox(value=True, label="Débit réel (codeur arithmétique, plus lent)",
                                                  info="Décochez pour accélérer une grosse campagne.")
+                            b_floor = gr.Number(value=proof.QUALITY_FLOOR_DB, label="Plancher de qualité (PSNR, dB)",
+                                                info="Utilisé par la preuve de compression : débit minimal qui "
+                                                "atteint cette qualité.")
                     with gr.Column(scale=5, min_width=340):
                         with ui_style.card("Résultats", "Sur les courbes, le meilleur codec est le plus **en haut à "
                                            "gauche** : plus de qualité pour moins de bits."):
@@ -707,6 +743,9 @@ def build(host=None):
                                 fig_ssim = gr.Plot(label="MS-SSIM")
                             bd = gr.Dataframe(label="BD-rate (négatif = moins de bits que la référence à qualité "
                                               "égale)", headers=["courbe", "BD-rate (%)"])
+                            proof_df = gr.Dataframe(label="Preuve de compression : taux au plancher et BD-rate contre "
+                                                    "JPEG 2000 et contre le modèle de base (négatif = moins de bits)",
+                                                    wrap=True)
                         with gr.Accordion("Détails de la campagne", open=False):
                             with gr.Row():
                                 ref = gr.Dropdown([], label="Référence du BD-rate")
@@ -719,6 +758,8 @@ def build(host=None):
                 show_outputs = [fig_psnr, fig_ssim, fig_time, bd, agg_table, ref, csv_file]
                 b_go.click(run_benchmark, [b_dataset, b_n, mode, b_keys, b_points, b_backend, b_real, b_name, ref,
                                            metric], [b_status, runs] + show_outputs, api_name="benchmark")
+                b_proof.click(run_proof_preset, [mode, b_floor, ref, metric], [b_status, runs] + show_outputs + [proof_df],
+                              api_name="proof")
                 for comp in (runs, ref, metric):      # .input : seulement les actions de l'utilisateur
                     comp.input(show_runs, [runs, ref, metric], show_outputs)
 
