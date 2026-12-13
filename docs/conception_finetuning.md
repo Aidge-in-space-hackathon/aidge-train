@@ -94,6 +94,12 @@ Test obligatoire (`tests/test_finetune.py`, sans réseau : poids aléatoires per
 5. **Fin** : purge de `_ais_tables`, contrôle d'aller-retour (§ 2, décision 2), sauvegarde. Arrêt propre, reprise, `should_stop`, `on_metrics` et codes de retour : inchangés (`conception_entrainement.md` § 2.3.1 et § 2.4).
 6. Le worker journalise `torch.cuda.max_memory_allocated()` à chaque ligne d'entraînement.
 
+**Écarts acceptés en vague 1** (à reprendre dans le compte rendu de chaque vague) :
+
+- La validation est plafonnée à 24 images (`MAX_VAL_IMAGES`) pour garder l'évaluation courte sur processeur.
+- Le contrôle de bout en bout (§ 2, décision 2 c) porte sur la première image de validation recadrée à 512 px (`ROUNDTRIP_MAX_SIDE`). Le décodage se fait avec un modèle reconstruit depuis le `state_dict`, et non avec l'instance entraînée, pour vérifier ce qui est réellement sauvegardé.
+- `to_job()` écrit le λ effectif dans la colonne `lmbda` (celui de la qualité si `lmbda` est vide), et non `None`.
+
 ## 7. Checkpoints et banc
 
 - Nom : `bmshj2018-{base}_c{in_ch}_N{N}_M{M}_q{quality}_lambda{λ:g}_ft{job_id}.pt` dans `config.CKPT_DIR` (en mode `--config` sans job : suffixe `_ft` seul). Écriture atomique inchangée.
@@ -127,6 +133,8 @@ Test obligatoire (`tests/test_finetune.py`, sans réseau : poids aléatoires per
 ```
 
   Chemins relatifs à `data/train/`. Un dossier source n'apparaît que dans un seul ensemble ; au moins un site entier est réservé au test ; `validate_split()` le vérifie et refuse aussi un dossier absent. Kodak reste un second jeu de test.
+
+**Écarts acceptés en vague 1** : `validate_split()` exige en plus que les ensembles `train` et `val` ne soient pas vides, et refuse les dossiers imbriqués entre ensembles (un dossier ne peut pas être le parent ou l'enfant d'un dossier d'un autre ensemble).
 - Gris : luminance BT.601 (`Image.convert("L")`, déjà utilisée par `images.load_image`). RGB : une image dont les trois canaux sont égaux est écartée avec un avertissement, jamais comptée comme couleur.
 
 ## 10. Validation (onglet 4 « Valider »)
