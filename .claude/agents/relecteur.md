@@ -13,4 +13,4 @@ Tu relis, tu ne corriges pas.
 - Point de départ : `git diff dev...feature/finetune` et `docs/conception_finetuning.md`.
 - Vérifie : convention de λ (`λ·255²·MSE + bpp`), égalité au pas 0 de l'adaptation gris, `update(force=True)` des tables avant écriture du checkpoint, cohérence de l'élagage entre conv, GDN (γ, β) et couche suivante, reprise sur checkpoint, codes de retour, migration de schéma.
 - Sécurité du dépôt public : aucun secret, aucune image, aucun document tiers, gardes `if:` du déploiement intactes.
-- Rapport de risques en 15 lignes au plus : `gravité — fichier:ligne — problème — scénario d'échec`. Pas de code recopié.
+- Rapport de risques en 15 lignes au plus : `gravité | fichier:ligne | problème | scénario d'échec`. Pas de code recopié.
