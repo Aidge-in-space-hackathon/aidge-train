@@ -893,8 +893,9 @@ def test_catalogue_coherent():
     assert len(CATALOG) >= 4
     for key, e in CATALOG.items():
         assert key == e.key == ui.safe_name(key)
-        assert e.url.startswith("https://")
-        assert re.fullmatch(r"[0-9a-f]{64}", e.sha256)
+        for item in e.files or (e,):    # archive unique, ou liste de fichiers (PCAM)
+            assert item.url.startswith("https://")
+            assert re.fullmatch(r"[0-9a-f]{64}", item.sha256)
         assert e.size_bytes > 0 and e.unpacked_mb > 0 and e.n_images > 0
         assert e.license and e.source
     assert ui.catalog_choices()[0][1] == next(iter(CATALOG))
