@@ -111,6 +111,11 @@ Test obligatoire (`tests/test_finetune.py`, sans réseau : poids aléatoires per
 ## 9. Données lunaires et splits
 
 - `dataset_catalog.CATALOG` : Curiosity et l'analogue DFKI existent. Ajout en vague 1 de `change3-pcam` (téléchargement à la demande, rien dans le dépôt ; l'entrée du catalogue et l'interface affichent la source, la citation demandée par le CNSA et le NAOC, et l'absence de licence explicite) : un sous-ensemble fixe de fichiers 2B (gris) et 2C (couleur) du miroir CASDC, chaque fichier épinglé par URL et SHA-256, choisi pour couvrir plusieurs stations du rover. Conversion à l'import : lecture de l'étiquette PDS3 attachée (pointeur `^IMAGE`, `LINES`, `LINE_SAMPLES`, `SAMPLE_BITS`) plutôt que des tailles d'en-tête codées en dur ; superpixel 2×2 pour le gris (décision 6) ; `training.imaging.to_8bit` pour le 16 bits.
+- **`change3-pcam`, sous-ensemble retenu** (96 prises, 1,12 Go, `dataset_catalog.PCAM_FILES`, import par `pcam.py`) : les « stations » sont les séquences d'observation du rover Yutu, quatre sites distincts (position du rover différente dans l'étiquette), rangés en `data/train/change3-pcam/station-NNNN/<prise>_2C.png` ou `_2B.png`.
+  - station-0005 (21 déc. 2013) : 12 prises 2B, gris 1176 x 864 (aucun 2C n'existe pour cette séquence) ;
+  - station-0006 (24 déc. 2013) : 28 prises 2C ; station-0007 (12 janv. 2014) : 28 prises 2C ; station-0008 (13 janv. 2014) : 28 prises 2C.
+  - Règle : parmi les prises caméra gauche et droite pleine résolution (« C ») de la séquence, 28 prises réparties régulièrement sur les 112 2C ; pas de prises sous-échantillonnées « Q » ; 2C avant 2B avant 2A pour une même prise ; une station entière va dans un seul ensemble des splits (suggestion : 0008 en test).
+  - Ordre de Bayer établi par corrélation avec le 2C : RGGB (R en haut à gauche), absent de l'étiquette.
 - Real Chang'e Lunar Landscape Dataset : import manuel par « Ajouter des images », jamais de téléchargement automatique.
 - **Splits** : `splits/<nom>.json`, versionné, sans aucune image :
 

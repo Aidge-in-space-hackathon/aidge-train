@@ -27,7 +27,7 @@ import pandas as pd
 from matplotlib.figure import Figure
 from PIL import Image
 
-from . import config, ui_style
+from . import config, pcam, ui_style
 from .dataset_catalog import CATALOG, download_archive
 from .images import IMAGE_EXTS, MODE_LABELS, list_images
 from .jobs import STATUS_LABELS, JobStore, is_legacy
@@ -445,6 +445,38 @@ def create_dataset(name, files, train_dir=None, max_upload_mb=None):
     return dest, messages
 
 
+def _install_file_list(entry, stage, root, report):
+    """! @brief Installe un jeu du catalogue fourni en liste de fichiers PCAM (une prise = un fichier).
+
+    Pour une même prise, seul le meilleur niveau de la liste est téléchargé. Chaque fichier est vérifié,
+    converti en PNG par pcam.import_products puis supprimé. Le jeu n'apparaît dans @p root qu'une fois complet.
+    @param entry   CatalogEntry dont @c files n'est pas vide.
+    @param stage   Dossier de préparation (vide, supprimé par l'appelant).
+    @param root    Dossier des jeux.
+    @param report  Fonction (fraction, description) de suivi.
+    @return Dossier du jeu installé.
+    @throws ValueError si un fichier est refusé (empreinte ou taille) ou si la place manque dans le jeu.
+    @throws OSError si le réseau ou le disque échoue.
+    """
+    by_name = {Path(f.url).name: f for f in entry.files}
+    chosen = pcam.choose_products([(Path(name), f.folder) for name, f in by_name.items()])
+    total = sum(by_name[p.name].size_bytes for p, *_ in chosen)
+    done = 0
+    for path, station, shot, level in chosen:
+        f = by_name[path.name]
+        raw = stage / path.name
+        download_archive(f, raw, lambda x, base=done: report((base + x * f.size_bytes) / total,
+                                                             f"Téléchargement de {entry.key}"))
+        pcam.import_products([(raw, station)], stage / "images")
+        raw.unlink()
+        done += f.size_bytes
+    final = root / entry.key
+    if final.is_dir():
+        final.rmdir()    # dossier vide laissé par un essai précédent ; un dossier avec contenu n'arrive pas ici
+    os.replace(stage / "images", final)
+    return final
+
+
 def install_catalog_dataset(key, train_dir=None, progress=None):
     """! @brief Télécharge un jeu du catalogue et l'installe dans le dossier des jeux.
 
@@ -476,6 +508,8 @@ def install_catalog_dataset(key, train_dir=None, progress=None):
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir()
     try:
+        if entry.files:
+            return _install_file_list(entry, stage, root, report), [], True
         archive = stage / "archive"
         download_archive(entry, archive, lambda f: report(f, f"Téléchargement de {entry.key}"))
         report(None, "Extraction et vérification des images")
@@ -503,7 +537,9 @@ def catalog_details(key):
         return ""
     text = (f"{e.description}\n\n{e.n_images} images, téléchargement de {e.size_bytes / 10 ** 6:.0f} Mo. "
             f"Licence : {e.license}. [Source]({e.source})")
-    return f"{text}\n\n**Conseil :** {e.advice}" if e.advice else text
+    if e.advice:
+        text += f"\n\n**Conseil :** {e.advice}"
+    return f"{text}\n\n**Source et citation :** {e.credit}" if e.credit else text
 
 
 def list_datasets(train_dir=None):
