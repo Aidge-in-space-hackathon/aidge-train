@@ -21,17 +21,32 @@ def agg_of(*frames):
 Q = [25, 28, 31, 34, 37]
 
 
-def test_pick_datasets_kodak_last():
-    assert proof.pick_datasets(["kodak", "lunaire", "autre"]) == ["lunaire", "autre", "kodak"]
-    assert proof.pick_datasets(["kodak"]) == ["kodak"]
-    assert proof.pick_datasets([]) == []
+def test_pick_datasets_one_moon_set_of_the_mode_and_kodak():
+    modes = {"lunaire-gris-v1 (test)": "gris", "lunaire-rgb-v1 (test)": "rgb"}
+    avail = ["kodak", "autre", "lunaire-gris-v1 (test)", "lunaire-rgb-v1 (test)"]
+    assert proof.pick_datasets(avail, "gris", modes) == ["lunaire-gris-v1 (test)", "kodak"]
+    assert proof.pick_datasets(avail, "rgb", modes) == ["lunaire-rgb-v1 (test)", "kodak"]
+    assert proof.pick_datasets(["kodak"], "rgb", modes) == ["kodak"]
+    assert proof.pick_datasets([], "rgb", modes) == []
 
 
 def test_base_model_key():
     assert proof.base_model_key("jpeg") is None
     assert proof.base_model_key("bmshj2018-hyperprior") is None
+    assert proof.base_model_key("bmshj2018-factorized") is None
+    assert proof.base_model_key("bmshj2018-factorized-ft-c1-n128-m192-lune") == "bmshj2018-factorized"
+    assert proof.base_model_key("bmshj2018-hyperprior-ft-c3-n128-m192-lune") == "bmshj2018-hyperprior"
     assert proof.base_model_key("balle2017-c3-n128") == "bmshj2018-factorized"
     assert proof.base_model_key("balle2017-c3-n128-hyperprior-x") == "bmshj2018-hyperprior"
+
+
+def test_bd_refusal_uses_finite_points():
+    a = agg_of(curve("jpeg2000", "JPEG 2000", "rgb", [0.2, 0.4, 0.8, 1.6, 3.2], Q))
+    ref = a[a["codec"] == "jpeg2000"]
+    nan = ref.copy()
+    nan["ms_ssim_db"] = [np.nan, 10, 12, 14, 16]
+    assert proof.bd_or_reason(ref, nan, "ms_ssim_db")[0] is not None
+    assert proof.estimate({"a": ["x"] * 20, "b": ["y"]}, ["a", "b"], ["c1", "c2"], points=4, max_images=8) == (9, 72)
 
 
 def test_compression_ratio():
@@ -96,11 +111,6 @@ def test_run_proof_one_campaign_per_dataset(monkeypatch, tmp_path):
     assert camps == ["preuve_lunaire_rgb", "preuve_kodak_rgb"]
     assert seen == [("preuve_lunaire_rgb", True, 24), ("preuve_kodak_rgb", True, 1)]
     assert len(table) == 2 and errors == ["lunaire : boum", "kodak : boum"]
-
-
-def test_pick_datasets_prefix_matches_split_test_sets():
-    names = proof.pick_datasets(["kodak", "autre", "lunaire-gris-v1 (test)"])
-    assert names == ["lunaire-gris-v1 (test)", "autre", "kodak"]
 
 
 def test_split_test_sets_become_bench_datasets(tmp_path, monkeypatch):

@@ -16,10 +16,10 @@ from .metrics import bd_rate
 
 ## Plancher de qualité par défaut (PSNR, dB) : en dessous, l'image n'est plus jugée exploitable.
 QUALITY_FLOOR_DB = 28.0
-## Jeux préférés, dans l'ordre : le jeu lunaire d'abord, Kodak en second.
-PROOF_DATASETS = ("lunaire", "kodak")
-## Nombre maximal d'images par jeu.
-PROOF_MAX_IMAGES = 24
+## Préfixe du nom des jeux lunaires (ensembles de test des splits lunaires).
+MOON_PREFIX = "lunaire"
+## Nombre maximal d'images par jeu (la campagne tourne de façon synchrone dans l'app).
+PROOF_MAX_IMAGES = 8
 ## Niveaux par codec (au moins 4 sont nécessaires au BD-rate).
 PROOF_POINTS = 8
 ## Codec de référence classique du BD-rate.
@@ -30,24 +30,36 @@ BASE_MODELS = {"hyperprior": "bmshj2018-hyperprior", "factorized": "bmshj2018-fa
 QUALITIES = {"psnr": "PSNR", "ms_ssim_db": "MS-SSIM"}
 
 
-def pick_datasets(available, preferred=PROOF_DATASETS):
-    """! @brief Jeux de la preuve parmi ceux qui existent.
+def split_modes():
+    """! @brief Mode (gris ou rgb) de chaque ensemble de test de split, lu dans le split.
 
-    Les jeux préférés présents d'abord (dans l'ordre ; un nom préféré retient aussi les jeux qui commencent
-    par lui, comme les ensembles de test des splits lunaires), puis les autres jeux sauf Kodak ; Kodak est
-    toujours le dernier, en second jeu de comparaison.
-    @param available  Noms des jeux disponibles (clés de images.datasets()).
-    @param preferred  Noms voulus, dans l'ordre.
-    @return Liste de noms sans doublon, Kodak en dernier.
+    @return Dictionnaire « <nom du split> (test) » -> mode ; les splits illisibles sont ignorés.
     """
-    names = []
-    for want in preferred:                     # nom exact, ou préfixe (« lunaire-gris-v1 (test) »)
-        names += sorted(n for n in available if (n == want or n.startswith(want)) and n not in names)
-    names += [n for n in available if n not in names and n != "kodak"]
-    if "kodak" in available and "kodak" not in names:
-        names.append("kodak")
-    if "kodak" in names:
-        names.remove("kodak")
+    from . import splits                       # import tardif : splits n'est utile qu'ici
+    out = {}
+    for path in splits.list_splits():
+        try:
+            s = splits.load_split(path)
+        except (OSError, ValueError):
+            continue
+        out[f"{s.name} (test)"] = s.mode
+    return out
+
+
+def pick_datasets(available, mode=None, modes=None):
+    """! @brief Jeux de la preuve : un seul jeu de test lunaire du mode demandé, puis Kodak, rien d'autre.
+
+    @param available  Noms des jeux disponibles (clés de images.datasets()).
+    @param mode       @c "gris" ou @c "rgb" ; None ne filtre pas sur le mode.
+    @param modes      Mode de chaque ensemble de test de split (split_modes() si None) ; un jeu absent
+                      de ce dictionnaire (jeu lunaire hors split) est accepté quel que soit le mode.
+    @return Liste de 0 à 2 noms : le jeu lunaire (le dernier par ordre alphabétique, donc la version la
+            plus récente) puis Kodak.
+    """
+    modes = split_modes() if modes is None else modes
+    moon = sorted(n for n in available if n.startswith(MOON_PREFIX) and (mode is None or modes.get(n, mode) == mode))
+    names = moon[-1:]
+    if "kodak" in available:
         names.append("kodak")
     return names
 
@@ -66,10 +78,14 @@ def base_model_key(key):
     """! @brief Modèle pré-entraîné de même famille qu'un codec appris, ou None.
 
     @param key  Identifiant de codec.
-    @return Clé du pré-entraîné (hyperprior si la clé le mentionne, factorisé sinon), None pour un codec
-            classique ou pour un pré-entraîné lui-même.
+    @return Clé du pré-entraîné de la famille (@c bmshj2018-<base>-ft-... a pour base @c <base> ; une série
+            balle2017 : hyperprior si la clé le mentionne, factorisé sinon), None pour un codec classique
+            ou pour un pré-entraîné lui-même.
     """
-    if key.startswith("bmshj2018") or not key.startswith("balle2017"):
+    for base, pretrained in BASE_MODELS.items():
+        if key.startswith(f"bmshj2018-{base}-ft-"):
+            return pretrained
+    if not key.startswith("balle2017"):
         return None
     return BASE_MODELS["hyperprior" if "hyperprior" in key else "factorized"]
 
@@ -99,12 +115,15 @@ def bd_or_reason(ref, test, metric):
     """
     if ref is None or len(ref) == 0:
         return None, "référence absente"
+    finite = {}
     for name, g in (("référence", ref), ("courbe", test)):
         g = g[np.isfinite(g[metric])].sort_values("bpp")
+        finite[name] = g
         if len(g) < 4:
             return None, f"{len(g)} points sur 4 ({name})"
         if not (np.diff(g["bpp"].to_numpy()) > 0).all() or not (np.diff(g[metric].to_numpy()) > 0).all():
             return None, f"{name} non monotone"
+    ref, test = finite["référence"], finite["courbe"]
     value = bd_rate(ref["bpp"], ref[metric], test["bpp"], test[metric])
     if math.isnan(value):
         return None, "pas de plage de qualité commune"
@@ -156,6 +175,20 @@ def proof_table(agg, floor=QUALITY_FLOOR_DB):
                         row[col] = _cell(*bd_or_reason(by_codec.get(ref_key), g, metric))
             rows.append(row)
     return pd.DataFrame(rows)
+
+
+def estimate(datasets_map, dataset_names, codec_keys, points=PROOF_POINTS, max_images=PROOF_MAX_IMAGES):
+    """! @brief Estimation de la charge d'une campagne : images mesurées, codecs et niveaux.
+
+    @param datasets_map   Dictionnaire nom -> chemins d'images.
+    @param dataset_names  Jeux à mesurer.
+    @param codec_keys     Identifiants des codecs.
+    @param points         Niveaux par codec.
+    @param max_images     Images par jeu au plus.
+    @return Couple (nombre d'images, nombre de codages = images x codecs x niveaux).
+    """
+    images = sum(min(len(datasets_map.get(n) or []), max_images) for n in dataset_names)
+    return images, images * len(codec_keys) * points
 
 
 def run_proof(datasets_map, dataset_names, mode, codec_keys, floor=QUALITY_FLOOR_DB, points=PROOF_POINTS,

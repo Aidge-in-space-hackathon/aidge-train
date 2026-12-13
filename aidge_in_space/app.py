@@ -348,15 +348,19 @@ def run_proof_preset(mode, floor, ref, metric, progress=gr.Progress()):
     @throws gr.Error si aucun jeu d'images ou aucun codec n'est disponible.
     """
     available = datasets()
-    names = proof.pick_datasets(list(available))
+    names = proof.pick_datasets(list(available), mode)
     keys = proof.proof_codec_keys(mode)
+    images, codings = proof.estimate(available, names, keys)
+    estimate = (f"Estimation : {images} images x {len(keys)} codecs x {proof.PROOF_POINTS} niveaux = "
+                f"{codings} codages (au plus {proof.PROOF_MAX_IMAGES} images par jeu).")
+    gr.Info(estimate)
     t0 = time.time()
     try:
         campaigns, table, errors = proof.run_proof(available, names, mode, keys, floor or proof.QUALITY_FLOOR_DB,
                                                    progress=lambda f, d: progress(f, desc=d))
     except ValueError as e:
         raise gr.Error(f"Preuve impossible : {e}.")
-    status = (f"Preuve de compression : {len(campaigns)} campagne(s) ({', '.join(campaigns)}), "
+    status = (f"{estimate}\n\nPreuve de compression : {len(campaigns)} campagne(s) ({', '.join(campaigns)}), "
               f"{len(keys)} codecs, débit réel, en {time.time() - t0:.0f} s. Plancher de qualité : "
               f"{floor or proof.QUALITY_FLOOR_DB:g} dB.")
     if errors:
