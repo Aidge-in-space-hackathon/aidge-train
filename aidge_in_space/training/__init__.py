@@ -1,11 +1,11 @@
-"""! @brief Paquet d'entraînement de Ballé 2017 : configuration (sans torch) et boucle (chargée à la demande).
+"""! @brief Paquet du fine-tuning bmshj2018 : configuration (sans torch) et boucle (chargée à la demande).
 
-TrainConfig et ConfigError sont importés tout de suite ; train et TrainResult, qui dépendent de
+FinetuneConfig et ConfigError sont importés tout de suite ; train et TrainResult, qui dépendent de
 torch, ne sont chargés qu'au premier accès pour que l'import de la configuration reste léger.
 """
-from .config import ConfigError, TrainConfig
+from .config import ConfigError, FinetuneConfig
 
-__all__ = ["TrainConfig", "ConfigError", "train", "TrainResult"]
+__all__ = ["FinetuneConfig", "ConfigError", "train", "TrainResult"]
 
 
 def __getattr__(name):

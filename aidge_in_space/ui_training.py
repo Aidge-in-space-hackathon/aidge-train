@@ -3,7 +3,8 @@
 L'interface n'entraîne jamais elle-même : elle écrit des jobs dans la file (aidge_in_space.jobs.JobStore)
 et lit leurs statuts, leurs métriques et leurs journaux. Toute la logique est dans des fonctions pures,
 testables sans lancer Gradio ; les callbacks de build_tabs() n'en sont que de minces adaptateurs qui
-convertissent les erreurs en messages simples (gr.Error, gr.Warning). Contrat : docs/conception_entrainement.md, § 2.7.
+convertissent les erreurs en messages simples (gr.Error, gr.Warning). Contrat : docs/conception_entrainement.md, § 2.7,
+et docs/conception_finetuning.md, § 8 (les jobs sont des fine-tunings bmshj2018, FinetuneConfig).
 
 Les actions sur un job (cancel_job, requeue_job, job_action, job_choices, worker_banner) servent aussi à l'onglet
 5 (aidge_in_space.ui_optim) : elles tiennent compte du type du job (@c train ou @c optim).
@@ -29,20 +30,26 @@ from PIL import Image
 from . import config, ui_style
 from .dataset_catalog import CATALOG, download_archive
 from .images import IMAGE_EXTS, MODE_LABELS, list_images
-from .jobs import STATUS_LABELS, JobStore
+from .jobs import STATUS_LABELS, JobStore, is_legacy
+from .splits import list_splits, load_split, validate_split
 from .training.imaging import to_8bit
-from .training.config import PRESETS, TrainConfig, schedule_for
+from .training.config import BASES, LAMBDAS, PRESETS, FinetuneConfig, preset_configs, schedule_for
 
-## Choix de N proposés.
-N_CHOICES = [32, 64, 96, 128, 192]
-## Choix de λ proposés.
-LAMBDA_CHOICES = [256, 512, 1024, 2048, 4096, 8192]
+## Qualités CompressAI proposées (point de départ du fine-tuning).
+QUALITY_CHOICES = list(LAMBDAS)
+## Bases proposées : (libellé, clé de training.config.BASES).
+BASE_CHOICES = [("Factorisé (voie carte)", "factorized"), ("Hyperprior (référence)", "hyperprior")]
+## Choix de λ proposés (convention CompressAI) : ceux des qualités et ceux de l'échelle de débit minimal.
+LAMBDA_CHOICES = sorted(set(LAMBDAS.values()) | {0.0009, 0.00045})
 ## Libellé du préréglage libre.
 CUSTOM_PRESET = "Personnalisé"
-## Préréglages affichés -> (clé de training.config.PRESETS ou None, λ cochés par défaut).
-PRESET_CHOICES = {"Test rapide (quelques minutes)": ("test_rapide", [2048]),
-                  "Standard (plusieurs heures, GPU conseillé)": ("standard", [512, 1024, 2048, 4096]),
-                  CUSTOM_PRESET: (None, None)}
+## Préréglages affichés -> clé de training.config.PRESETS, ou None (réglages libres).
+PRESET_CHOICES = {"Test rapide (quelques minutes)": "test_rapide",
+                  "Échelle de débit minimal (5 modèles)": "echelle_debit_minimal",
+                  CUSTOM_PRESET: None}
+## Réglages du formulaire hors préréglage (ceux de FinetuneConfig par défaut).
+FORM_DEFAULTS = {k: v for k, v in FinetuneConfig().to_dict().items()
+                 if k in ("base", "quality", "steps", "batch_size", "lr", "crop", "n_patches", "seed")}
 ## Capacité BRAM du Zynq-7020 retenue (voir config.BRAM_BYTES).
 BRAM_BYTES = config.BRAM_BYTES
 ## Taille d'image pour l'estimation des MAC par pixel.
@@ -523,12 +530,14 @@ def dataset_samples(name, train_dir=None):
 # ---------------------------------------------------------------- onglet Entraîner
 
 @functools.lru_cache(maxsize=64)
-def _estimate(mode, N, gdn_last):
+def _estimate(mode, base, quality):
     """! @brief Calcul (mis en cache) de estimate()."""
-    from .nn import Balle2017
     from .profiling import profile_module, summarize
+    from .training.adapt import build_model
+    from .training.config import channels
     in_ch = 1 if mode == "gris" else 3
-    model = Balle2017(in_ch, N, gdn_last)
+    N, M = channels(quality)
+    model = build_model(base, N, M, in_ch)
     s = summarize(profile_module(model.g_a, (1, in_ch) + ESTIMATE_SHAPE))
     params = int(s["paramètres"])
     mac_px = s["GMAC"] * 1e9 / (ESTIMATE_SHAPE[0] * ESTIMATE_SHAPE[1])
@@ -538,7 +547,7 @@ def _estimate(mode, N, gdn_last):
     def sp(v):
         return f"{v:,.0f}".replace(",", " ")
 
-    md = (f"**Encodeur embarqué** (`g_a`, {MODE_LABELS[mode].lower()}, N={N}) : **{sp(params)}** paramètres, "
+    md = (f"**Encodeur embarqué** (`g_a`, {MODE_LABELS[mode].lower()}, N={N}, M={M}) : **{sp(params)}** paramètres, "
           f"**{sp(mac_px)}** MAC par pixel, poids en INT8 : **{sp(kib)} Kio**.\n\n"
           f"Tient dans la mémoire BRAM du Zynq-7020 (environ {BRAM_BYTES / 1024:.0f} Kio) : "
           f"**{'oui' if fits else 'non'}**.")
@@ -546,38 +555,58 @@ def _estimate(mode, N, gdn_last):
             "bram_bytes": BRAM_BYTES, "fits_bram": fits, "markdown": md}
 
 
-def estimate(mode, N, gdn_last):
+def estimate(mode, base, quality):
     """! @brief Coût de l'encodeur embarqué d'un réglage (paramètres, MAC par pixel, poids INT8, tient dans la BRAM).
 
-    @param mode      @c "gris" ou @c "rgb".
-    @param N         Largeur du modèle (entre 8 et 512).
-    @param gdn_last  Présence de la GDN finale.
+    @param mode     @c "gris" ou @c "rgb".
+    @param base     @c "factorized" ou @c "hyperprior" (seul g_a est compté).
+    @param quality  Qualité CompressAI (1 à 8), qui fixe N et M.
     @return Dictionnaire @c params, @c mac_per_pixel, @c int8_bytes, @c int8_kib, @c bram_bytes, @c fits_bram, @c markdown.
-    @throws ValueError si le mode ou N est invalide.
+    @throws ValueError si le mode, la base ou la qualité est invalide.
     """
     if mode not in MODE_LABELS:
         raise ValueError(f"mode invalide : {mode!r}")
-    if isinstance(N, bool) or not isinstance(N, (int, float)) or N != int(N) or not 8 <= N <= 512:
-        raise ValueError(f"N doit être un entier entre 8 et 512 (reçu {N!r})")
-    return dict(_estimate(mode, int(N), bool(gdn_last)))
+    if base not in BASES:
+        raise ValueError(f"base invalide : {base!r}")
+    if isinstance(quality, bool) or not isinstance(quality, (int, float)) or quality not in LAMBDAS:
+        raise ValueError(f"qualité : entier de 1 à 8 attendu (reçu {quality!r})")
+    return dict(_estimate(mode, base, int(quality)))
 
 
 def preset_values(preset):
     """! @brief Valeurs des champs du formulaire pour un préréglage.
 
     @param preset  Libellé d'un préréglage de PRESET_CHOICES.
-    @return Dictionnaire @c N, @c gdn_last, @c lambdas, @c steps, @c batch_size, @c lr, @c crop, @c n_patches, @c seed ;
-            vide pour « Personnalisé ».
+    @return Dictionnaire @c quality, @c lambdas, @c steps, @c batch_size, @c lr, @c crop, @c n_patches, @c seed ;
+            vide pour « Personnalisé ». @c lambdas est vide : λ de la qualité (ou ceux du préréglage, voir launch_jobs()).
     @throws ValueError si le préréglage est inconnu.
     """
     if preset not in PRESET_CHOICES:
         raise ValueError(f"préréglage inconnu : {preset!r}")
-    key, lambdas = PRESET_CHOICES[preset]
+    key = PRESET_CHOICES[preset]
     if key is None:
         return {}
     p = PRESETS[key]
-    out = {k: p[k] for k in ("N", "gdn_last", "steps", "batch_size", "lr", "crop", "n_patches", "seed")}
-    out["lambdas"] = list(lambdas)
+    first = {**FORM_DEFAULTS, **p["fields"], **p["jobs"][0]}
+    out = {k: first[k] for k in ("quality", "steps", "batch_size", "lr", "crop", "n_patches", "seed")}
+    out["lambdas"] = []
+    return out
+
+
+def split_choices(folder=None):
+    """! @brief Splits proposés : couples (« nom (mode) », chemin relatif au dépôt).
+
+    @param folder  Dossier des splits ; None : splits/ à la racine du dépôt.
+    @return Liste de couples, triée par nom de fichier ; un fichier illisible est signalé dans son libellé.
+    """
+    out = []
+    for path in list_splits(folder):
+        try:
+            s = load_split(path)
+            label = f"{s.name} ({s.mode})"
+        except ValueError:
+            label = f"{path.stem} (illisible)"
+        out.append((label, _portable_path(path)))
     return out
 
 
@@ -600,48 +629,58 @@ def _num(field, v):
     return int(v) if float(v) == int(v) else v
 
 
-def launch_jobs(store, name, author, dataset, mode, N, gdn_last, lambdas, steps, batch_size, lr, crop,
-                n_patches, seed, train_dir=None):
-    """! @brief Crée un job d'entraînement par valeur de λ (tout ou rien).
+def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps, batch_size, lr, crop,
+                n_patches, seed, preset=None, train_dir=None):
+    """! @brief Crée les jobs de fine-tuning d'un formulaire (tout ou rien).
 
-    Toutes les configurations sont validées avant la première soumission.
+    Un job par λ coché (aucun λ coché : un job au λ de la qualité). Avec le préréglage à plusieurs jobs
+    (« Échelle de débit minimal »), ce sont ses jobs (qualité et λ propres) qui sont créés, avec les autres
+    réglages du formulaire. Toutes les configurations sont validées avant la première soumission.
     @param store       JobStore.
     @param name        Nom du run (obligatoire).
     @param author      Auteur (facultatif).
-    @param dataset     Nom du jeu d'images sous @p train_dir.
-    @param mode        @c "gris" ou @c "rgb".
-    @param N           Largeur du modèle.
-    @param gdn_last    Présence de la GDN finale.
-    @param lambdas     Valeurs de λ (dédupliquées, triées).
+    @param split       Fichier de split (relatif au dépôt ou absolu), voir split_choices().
+    @param mode        @c "gris" ou @c "rgb" (doit être celui du split).
+    @param base        @c "factorized" ou @c "hyperprior".
+    @param quality     Qualité CompressAI de départ (1 à 8).
+    @param lambdas     Valeurs de λ (convention CompressAI, dédupliquées, triées) ; vide : λ de la qualité.
     @param steps       Nombre de pas.
     @param batch_size  Patchs par lot.
     @param lr          Pas d'apprentissage.
-    @param crop        Côté des patchs.
+    @param crop        Côté des patchs (multiple de 64).
     @param n_patches   Patchs pré-extraits.
     @param seed        Graine.
-    @param train_dir   Dossier des jeux ; None : config.TRAIN_DIR.
-    @return Identifiants des jobs créés, dans l'ordre croissant des λ.
-    @throws ValueError (dont ConfigError) si le nom est vide, si aucun λ n'est choisi, si le jeu est absent
-            ou vide, ou si un réglage est invalide.
+    @param preset      Libellé de PRESET_CHOICES, ou None.
+    @param train_dir   Dossier des données du split ; None : config.TRAIN_DIR.
+    @return Identifiants des jobs créés, dans l'ordre de création.
+    @throws ValueError (dont ConfigError) si le nom est vide, si le split est absent, invalide ou d'un autre
+            mode, ou si un réglage est invalide.
     """
     name = (name or "").strip()
     if not name:
         raise ValueError("Donnez un nom au run.")
     if mode not in MODE_LABELS:
         raise ValueError("Choisissez le mode (gris ou couleur).")
-    lams = sorted({float(_num("λ", v)) for v in (lambdas or [])})
-    if not lams:
-        raise ValueError("Cochez au moins une valeur de λ.")
-    root = Path(train_dir) if train_dir is not None else Path(config.TRAIN_DIR)
-    if not dataset or not any(d["name"] == dataset for d in list_datasets(root)):
-        raise ValueError("Choisissez un jeu d'images existant (ou ajoutez-en un avec « Ajouter des images »).")
+    if not split:
+        raise ValueError("Choisissez un split (fichier splits/<nom>.json : dossiers d'entraînement, de "
+                         "validation et de test).")
+    from .training.config import resolve_path
+    s = validate_split(load_split(resolve_path(split)), train_dir)
+    if s.mode != mode:
+        raise ValueError(f"Le split « {s.name} » est en mode {s.mode} : choisissez ce mode ou un autre split.")
+    lams = sorted({float(_num("λ", v)) for v in (lambdas or [])}) or [None]
     steps = _num("nombre de pas", steps)
-    base = {"name": name, "author": (author or "").strip(), "train_dir": _portable_path(root / dataset),
-            "in_ch": 1 if mode == "gris" else 3, "N": _num("N", N), "gdn_last": bool(gdn_last),
-            "steps": steps, "batch_size": _num("batch", batch_size), "lr": lr, "crop": _num("crop", crop),
-            "n_patches": _num("patchs", n_patches), "seed": _num("graine", seed), **schedule_for(steps)}
-    configs = [TrainConfig.from_dict({**base, "lmbda": lam}) for lam in lams]
-    return [store.submit(c.to_dict()) for c in configs]
+    common = {"name": name, "author": (author or "").strip(), "split": _portable_path(resolve_path(split)),
+              "mode": mode, "base": base, "steps": steps, "batch_size": _num("batch", batch_size), "lr": lr,
+              "crop": _num("crop", crop), "n_patches": _num("patchs", n_patches), "seed": _num("graine", seed),
+              **schedule_for(steps)}
+    key = PRESET_CHOICES.get(preset)
+    if key is not None and len(PRESETS[key]["jobs"]) > 1:
+        configs = preset_configs(key, **common)
+    else:
+        q = _num("qualité", quality)
+        configs = [FinetuneConfig.from_dict({**common, "quality": q, "lmbda": lam}) for lam in lams]
+    return [store.submit(c.to_job()) for c in configs]
 
 
 def format_duration(seconds):
@@ -920,25 +959,26 @@ def job_action(action, store, job_id, *args, missing="Sélectionnez d'abord un e
 
 
 def duplicate_config(store, job_id):
-    """! @brief Valeurs du formulaire d'entraînement pour refaire un job avec les mêmes réglages.
+    """! @brief Valeurs du formulaire de fine-tuning pour refaire un job avec les mêmes réglages.
 
     @param store   JobStore.
     @param job_id  Identifiant du job.
-    @return Dictionnaire @c name (« nom (copie) »), @c author, @c dataset, @c mode, @c preset, @c lambdas,
-            @c N, @c gdn_last, @c steps, @c batch_size, @c lr, @c crop, @c n_patches, @c seed.
+    @return Dictionnaire @c name (« nom (copie) »), @c author, @c split, @c mode, @c preset, @c base, @c quality,
+            @c lambdas, @c steps, @c batch_size, @c lr, @c crop, @c n_patches, @c seed.
     @throws KeyError si le job est inconnu.
-    @throws ValueError si le job est une optimisation Aidge : ce formulaire ne concerne que les entraînements.
+    @throws ValueError si le job est une optimisation Aidge, ou un ancien entraînement Ballé 2017 (historique).
     """
     job = store.get(int(job_id))
     if job.kind == "optim":
         raise ValueError("Ce job est une optimisation Aidge : réglez-la dans l'onglet 5.")
-    c = job.config
-    lam = job.lmbda
-    return {"name": f"{job.name} (copie)", "author": job.author, "dataset": Path(c.get("train_dir", "")).name,
-            "mode": "gris" if job.in_ch == 1 else "rgb", "preset": CUSTOM_PRESET,
-            "lambdas": [int(lam) if lam == int(lam) else lam], "N": job.N, "gdn_last": c.get("gdn_last", True),
-            "steps": job.steps, "batch_size": c.get("batch_size", 16), "lr": c.get("lr", 1e-4),
-            "crop": c.get("crop", 256), "n_patches": c.get("n_patches", 8000), "seed": c.get("seed", 1234)}
+    if is_legacy(job):
+        raise ValueError("Ce job est un ancien entraînement Ballé 2017 (historique) : ses réglages ne s'appliquent "
+                         "plus au fine-tuning.")
+    c = FinetuneConfig.from_job(job.config)
+    return {"name": f"{job.name} (copie)", "author": job.author, "split": c.split, "mode": c.mode,
+            "preset": CUSTOM_PRESET, "base": c.base, "quality": c.quality, "lambdas": [c.effective_lmbda],
+            "steps": c.steps, "batch_size": c.batch_size, "lr": c.lr, "crop": c.crop, "n_patches": c.n_patches,
+            "seed": c.seed}
 
 
 def worker_banner(store, kind="train"):
@@ -1040,15 +1080,13 @@ def _form_updates(vals, store_choices_ds):
     """! @brief gr.update pour chaque champ du formulaire à partir d'un dictionnaire de valeurs.
 
     @param vals              Dictionnaire de valeurs (clés absentes : champ inchangé).
-    @param store_choices_ds  Noms de jeux existants (un jeu absent laisse le champ inchangé).
+    @param store_choices_ds  Splits existants (chemins ; un split absent laisse le champ inchangé).
     @return Liste de gr.update dans l'ordre FORM_KEYS.
     """
     out = []
     for k in FORM_KEYS:
-        if k not in vals or (k == "dataset" and vals[k] not in store_choices_ds):
+        if k not in vals or (k == "split" and vals[k] not in store_choices_ds):
             out.append(gr.update())
-        elif k == "N":
-            out.append(gr.update(choices=sorted(set(N_CHOICES) | {vals[k]}), value=vals[k]))
         elif k == "lambdas":
             out.append(gr.update(choices=sorted(set(LAMBDA_CHOICES) | set(vals[k])), value=vals[k]))
         else:
@@ -1056,15 +1094,15 @@ def _form_updates(vals, store_choices_ds):
     return out
 
 
-## Champs du formulaire d'entraînement, dans l'ordre des composants.
-FORM_KEYS = ["preset", "name", "author", "dataset", "mode", "N", "gdn_last", "lambdas", "steps", "batch_size",
+## Champs du formulaire de fine-tuning, dans l'ordre des composants.
+FORM_KEYS = ["preset", "name", "author", "split", "mode", "base", "quality", "lambdas", "steps", "batch_size",
              "lr", "crop", "n_patches", "seed"]
 
 
 def _initial_estimate(vals):
     """! @brief Encart d'estimation initial du formulaire (texte vide si le calcul échoue)."""
     try:
-        return estimate("gris", vals["N"], vals["gdn_last"])["markdown"]
+        return estimate("gris", vals.get("base", "factorized"), vals["quality"])["markdown"]
     except Exception:
         return ""
 
@@ -1089,7 +1127,8 @@ def build_tabs(store=None, tabs=None):
     mark_codecs_loaded({j.id for j in visible_jobs(store) if j.status == "done"})
     ds_choices = dataset_choices()
     ds_names = [v for _, v in ds_choices]
-    first = preset_values(next(iter(PRESET_CHOICES)))
+    sp_choices = split_choices()
+    first = {**FORM_DEFAULTS, **preset_values(next(iter(PRESET_CHOICES)))}
     nav = [tabs] if tabs is not None else []
     jobs0 = job_choices(store)
 
@@ -1099,8 +1138,9 @@ def build_tabs(store=None, tabs=None):
 
     # ------------------------------------------------ Entraîner
     with gr.Tab("1. Entraîner", id="entrainement") as tab_train:
-        ui_style.intro("**Apprenez à un modèle à compresser des images.** Partez d'un préréglage, choisissez vos images, "
-                       "ajustez si besoin, puis lancez. Un modèle est entraîné pour chaque valeur de λ cochée.",
+        ui_style.intro("**Spécialisez un modèle de compression pré-entraîné sur vos images.** Partez d'un préréglage, "
+                       "choisissez un split, ajustez si besoin, puis lancez. Un modèle est fine-tuné pour chaque λ coché "
+                       "(aucun : le λ de la qualité).",
                        "l'onglet **2. Suivre** s'ouvre tout seul pour montrer la progression.")
         with gr.Row():
             with gr.Column(scale=1, min_width=320):
@@ -1111,7 +1151,10 @@ def build_tabs(store=None, tabs=None):
                         t_name = gr.Textbox(label="Nom du run", placeholder="lune-essai-1",
                                             info="Regroupe les modèles de cet entraînement.")
                         t_author = gr.Textbox(label="Auteur", info="Facultatif : votre prénom.")
-                with ui_style.card("Images d'entraînement", "Les images avec lesquelles le modèle apprend."):
+                with ui_style.card("Images d'entraînement", "Le split dit quels dossiers servent à l'entraînement, "
+                                   "à la validation et au test."):
+                    t_split = gr.Dropdown(sp_choices, value=sp_choices[0][1] if sp_choices else None, label="Split",
+                                          info="Fichier splits/<nom>.json du dépôt.")
                     t_dataset = gr.Dropdown(ds_choices, value=ds_names[0] if ds_names else None, label="Jeu d'images")
                     d_gallery = gr.Gallery(dataset_samples(ds_names[0]) if ds_names else [], label="Aperçu du jeu",
                                            show_label=False, columns=6, height=130, object_fit="contain")
@@ -1132,22 +1175,22 @@ def build_tabs(store=None, tabs=None):
                 with ui_style.card("Réglages du modèle"):
                     t_mode = gr.Radio([(v, k) for k, v in MODE_LABELS.items()], value="gris", label="Mode",
                                       info="Le type d'images que le modèle saura compresser.")
+                    t_base = gr.Radio(BASE_CHOICES, value=first["base"], label="Modèle de départ",
+                                      info="Poids pré-entraînés de CompressAI (Ballé 2018).")
+                    t_quality = gr.Dropdown(QUALITY_CHOICES, value=first["quality"], label="Qualité de départ",
+                                            info="1 = débit le plus bas ; fixe N, M et le λ par défaut.")
                     t_lambdas = gr.CheckboxGroup(LAMBDA_CHOICES, value=first["lambdas"], label="Valeurs de λ",
-                                                 info="Le compromis qualité/taille : grand λ donne une meilleure "
-                                                 "qualité, mais plus de bits.")
+                                                 info="Perte λ·255²·MSE + bpp (λ_2017 = λ · 65 025). Aucun coché : "
+                                                 "le λ de la qualité.")
                     t_steps = gr.Number(value=first["steps"], precision=0, minimum=1, label="Nombre de pas",
-                                        info="Durée de l'entraînement : plus de pas, plus de temps de calcul.")
-                    t_N = gr.Dropdown(N_CHOICES, value=first["N"], label="Largeur du modèle (N)",
-                                      info="Plus N est grand, meilleur est le modèle, mais plus il est lourd.")
+                                        info="Durée du fine-tuning : plus de pas, plus de temps de calcul.")
                     with gr.Accordion("Réglages avancés", open=False):
-                        t_gdn = gr.Checkbox(value=first["gdn_last"], label="GDN finale",
-                                            info="Comme dans l'article ; décochez pour une variante plus légère.")
                         t_batch = gr.Number(value=first["batch_size"], precision=0, minimum=1, label="Taille du lot",
                                             info="Nombre de morceaux d'image traités ensemble.")
                         t_lr = gr.Number(value=first["lr"], minimum=1e-7, maximum=0.01, label="Pas d'apprentissage",
                                          info="Vitesse d'apprentissage (1e-4 convient en général).")
-                        t_crop = gr.Number(value=first["crop"], precision=0, minimum=32, label="Taille des morceaux",
-                                           info="Côté des morceaux d'image, multiple de 16.")
+                        t_crop = gr.Number(value=first["crop"], precision=0, minimum=64, label="Taille des morceaux",
+                                           info="Côté des morceaux d'image, multiple de 64.")
                         t_patches = gr.Number(value=first["n_patches"], precision=0, minimum=1,
                                               label="Nombre de morceaux gardés en mémoire",
                                               info="Plus il est grand, plus la mémoire utilisée augmente.")
@@ -1158,7 +1201,7 @@ def build_tabs(store=None, tabs=None):
                     t_estimate = gr.Markdown(_initial_estimate(first))
                 t_go = gr.Button("Lancer l'entraînement", variant="primary", elem_classes="main-action")
                 t_result = gr.Markdown()
-    form = [t_preset, t_name, t_author, t_dataset, t_mode, t_N, t_gdn, t_lambdas, t_steps, t_batch, t_lr,
+    form = [t_preset, t_name, t_author, t_split, t_mode, t_base, t_quality, t_lambdas, t_steps, t_batch, t_lr,
             t_crop, t_patches, t_seed]
 
     # ------------------------------------------------ Suivre
@@ -1250,30 +1293,30 @@ def build_tabs(store=None, tabs=None):
         except ValueError as e:
             raise gr.Error(str(e)) from None
         vals.pop("preset", None)
-        return _form_updates(vals, ds_names_now())[1:]
+        return _form_updates(vals, splits_now())[1:]
 
-    # Noms des jeux existants à l'instant.
-    def ds_names_now():
-        return [v for _, v in dataset_choices()]
+    # Splits existants à l'instant (chemins).
+    def splits_now():
+        return [v for _, v in split_choices()]
 
     # Met à jour l'encart d'estimation.
-    def on_estimate(m, n, g):
+    def on_estimate(m, b, q):
         try:
-            return estimate(m, n, g)["markdown"]
+            return estimate(m, b, q)["markdown"]
         except (ValueError, TypeError):
             return "Estimation indisponible pour ces réglages."
 
     t_preset.input(on_preset, t_preset, form[1:])
-    for comp in (t_mode, t_N, t_gdn):
-        comp.change(on_estimate, [t_mode, t_N, t_gdn], t_estimate, show_progress="hidden")
+    for comp in (t_mode, t_base, t_quality):
+        comp.change(on_estimate, [t_mode, t_base, t_quality], t_estimate, show_progress="hidden")
 
     # Adaptateur de launch_jobs : ouvre le suivi sur le premier entraînement créé.
     def on_launch(*vals):
         v = dict(zip(FORM_KEYS, vals))
         try:
-            ids = launch_jobs(store, v["name"], v["author"], v["dataset"], v["mode"], v["N"], v["gdn_last"],
+            ids = launch_jobs(store, v["name"], v["author"], v["split"], v["mode"], v["base"], v["quality"],
                               v["lambdas"], v["steps"], v["batch_size"], v["lr"], v["crop"], v["n_patches"],
-                              v["seed"])
+                              v["seed"], preset=v["preset"])
         except ValueError as e:
             raise gr.Error(str(e)) from None
         txt = "Entraînements créés : " + ", ".join(f"n°{i}" for i in ids) + "."
@@ -1316,9 +1359,9 @@ def build_tabs(store=None, tabs=None):
     # Adaptateur de duplicate_config.
     def on_dup(job_id):
         vals = job_action(duplicate_config, store, job_id)
-        names = ds_names_now()
-        if vals["dataset"] not in names:
-            gr.Warning(f"Le jeu d'images « {vals['dataset']} » n'existe plus : choisissez-en un autre.")
+        names = splits_now()
+        if vals["split"] not in names:
+            gr.Warning(f"Le split « {vals['split']} » n'existe plus : choisissez-en un autre.")
         gr.Info("Configuration copiée dans l'onglet Entraîner.")
         return _form_updates(vals, names) + go("entrainement")
 
@@ -1326,11 +1369,11 @@ def build_tabs(store=None, tabs=None):
     s_requeue.click(on_requeue, s_pick, s_msg)
     s_dup.click(on_dup, s_pick, form + nav)
 
-    # Ouverture de l'onglet Entraîner : jeux créés depuis une autre session.
-    def on_train_tab(current):
-        return choice_update(dataset_choices(), current)
+    # Ouverture de l'onglet Entraîner : jeux et splits créés depuis une autre session.
+    def on_train_tab(current, current_split):
+        return choice_update(dataset_choices(), current), choice_update(split_choices(), current_split)
 
-    tab_train.select(on_train_tab, t_dataset, t_dataset, show_progress="hidden")
+    tab_train.select(on_train_tab, [t_dataset, t_split], [t_dataset, t_split], show_progress="hidden")
 
     # Relie ce qui dépend des onglets créés ensuite par l'app (voir la description de la valeur renvoyée).
     def connect(mode, reload_outputs, reload_fn, menus_fn=None, open_model_fn=None, open_model_outputs=()):
