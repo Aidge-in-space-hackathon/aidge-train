@@ -1,8 +1,11 @@
 """Tests de l'entraînement (paquet training, CLI train) : python -m pytest tests/test_training.py
 
-Tout tourne sur CPU, dans des dossiers temporaires, avec des images générées (aucun réseau,
-ni vrai outputs/ ni vrai data/). Le contrat est dans docs/conception_entrainement.md (§ 2.2 à 2.4, 2.9).
+Tout tourne sur CPU, dans des dossiers temporaires, avec des images générées et un petit checkpoint
+init_from aléatoire (aucun réseau, ni vrai outputs/ ni vrai data/). Contrats : docs/conception_finetuning.md
+(modèle, boucle, checkpoints) et docs/conception_entrainement.md (§ 2.3 et 2.4 : reprise, arrêt, CLI).
+Le fine-tuning lui-même est testé plus en détail dans tests/test_finetune.py.
 """
+import json
 import os
 
 import numpy as np
@@ -10,11 +13,11 @@ import pytest
 import torch
 from PIL import Image
 
-from aidge_in_space import jobs, train as train_cli
+from aidge_in_space import config, jobs, train as train_cli
 from aidge_in_space.codecs import balle2017
-from aidge_in_space.training import ConfigError, TrainConfig
-from aidge_in_space.training import loop
-from aidge_in_space.training.config import PRESETS, schedule_for
+from aidge_in_space.nn import Balle2017
+from aidge_in_space.training import ConfigError, FinetuneConfig
+from aidge_in_space.training import adapt, loop
 
 CPU = torch.device("cpu")
 
@@ -32,18 +35,37 @@ def make_images(folder, n=3, size=96, seed=0):
 
 
 @pytest.fixture
-def dirs(tmp_path):
-    """Jeux d'entraînement et d'évaluation générés."""
-    return make_images(tmp_path / "train", 3), make_images(tmp_path / "eval", 2, seed=5)
+def dirs(tmp_path, monkeypatch):
+    """Split gris (train, val, test) sous tmp_path/train et checkpoint init_from minuscule (N=16, M=24)."""
+    root = tmp_path / "train"
+    monkeypatch.setattr(config, "TRAIN_DIR", root)
+    make_images(root / "lune" / "a", 3)
+    make_images(root / "lune" / "b", 1, seed=5)
+    make_images(root / "lune" / "c", 1, seed=7)
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps({"name": "lune", "mode": "gris", "train": ["lune/a"], "val": ["lune/b"],
+                                 "test": ["lune/c"]}), encoding="utf-8")
+    init = tmp_path / "init.pt"
+    torch.manual_seed(0)
+    model = adapt.build_model("factorized", 16, 24)
+    cfg = FinetuneConfig(mode="rgb").to_cfg_dict()
+    cfg.update(N=16, M=24)
+    torch.save({"state_dict": model.state_dict(), "cfg": cfg, "pruned": {"N": 16, "M": 24, "kept": {}, "from": "t"}},
+               init)
+    return split, init
 
 
 def tiny(dirs, **kw):
-    """Configuration minuscule (N=16, crop 64, 4 pas)."""
-    base = dict(name="essai", author="Alice", train_dir=str(dirs[0]), eval_dir=str(dirs[1]),
-                N=16, crop=64, batch_size=2, n_patches=8, steps=4, log_every=2, eval_every=4,
-                save_every=4, n_eval_images=1, lmbda=2048)
+    """Configuration minuscule (N=16, M=24 par init_from, crop 64, 4 pas)."""
+    base = dict(name="essai", author="Alice", split=str(dirs[0]), init_from=str(dirs[1]), crop=64, batch_size=2,
+                n_patches=8, steps=4, log_every=2, eval_every=4, save_every=4)
     base.update(kw)
-    return TrainConfig(**base)
+    return FinetuneConfig(**base)
+
+
+def ft_name(suffix="", lmbda="0.0018"):
+    """Nom du checkpoint d'une configuration tiny()."""
+    return f"bmshj2018-factorized_c1_N16_M24_q1_lambda{lmbda}_ft{suffix}.pt"
 
 
 def run_tiny(cfg, ckpt, **kw):
@@ -51,50 +73,18 @@ def run_tiny(cfg, ckpt, **kw):
     return loop.train(cfg, ckpt, device=CPU, run_info=kw.pop("run_info", None), **kw)
 
 
-# --- TrainConfig ----------------------------------------------------------------------------
-
-def test_defaults_et_roundtrip(tmp_path):
-    cfg = TrainConfig()
-    assert cfg.name == "" and cfg.N == 128 and cfg.crop == 256 and cfg.steps == 50_000
-    d = cfg.to_dict()
-    assert isinstance(d["lmbda"], int) and d["lmbda"] == 2048
-    assert TrainConfig.from_dict(d) == cfg
-    p = tmp_path / "c.yaml"
-    cfg.to_yaml(p)
-    assert TrainConfig.from_yaml(p) == cfg
-    assert "name" not in cfg.to_cfg_dict() and "author" not in cfg.to_cfg_dict()
-    assert TrainConfig(in_ch=3).mode == "rgb" and cfg.mode == "gris"
-
-
-@pytest.mark.parametrize("bad", [
-    {"inconnue": 1}, {"crop": 50}, {"crop": 8}, {"crop": "abc"}, {"crop": True}, {"N": 4}, {"N": 1000},
-    {"in_ch": 2}, {"lmbda": 0}, {"lmbda": float("inf")}, {"lr": 0}, {"lr": 1.0}, {"steps": 0},
-    {"batch_size": 0}, {"lr_decay_at": 0}, {"lr_decay_at": 1.5}, {"n_eval_images": 0},
-    {"gdn_last": 1}, {"name": "x" * 61}, {"name": "a\x00b"}, {"train_dir": ""},
-    {"n_patches": 200_000, "crop": 1024}, {"seed": -1}, {"log_every": 0},
-])
-def test_config_invalide(bad):
-    with pytest.raises(ValueError):
-        TrainConfig.from_dict(bad)
-    with pytest.raises(ConfigError):
-        TrainConfig.from_dict(bad)
-
-
 def test_config_normalise_et_yaml_invalide(tmp_path):
-    assert TrainConfig(name="  lune  ").name == "lune"
-    assert TrainConfig.from_dict({"crop": 64.0}).crop == 64
+    assert FinetuneConfig(name="  lune  ").name == "lune"
+    assert FinetuneConfig.from_dict({"crop": 64.0}).crop == 64
     with pytest.raises(FileNotFoundError):
-        TrainConfig.from_yaml(tmp_path / "absent.yaml")
+        FinetuneConfig.from_yaml(tmp_path / "absent.yaml")
     (tmp_path / "liste.yaml").write_text("- 1\n- 2\n", encoding="utf-8")
     with pytest.raises(ConfigError):
-        TrainConfig.from_yaml(tmp_path / "liste.yaml")
-
-
-def test_schedule_et_presets():
-    assert schedule_for(300) == dict(log_every=10, eval_every=150, save_every=100, n_eval_images=2)
-    assert schedule_for(50000) == dict(log_every=200, eval_every=2500, save_every=5000, n_eval_images=4)
-    for preset in PRESETS.values():
-        TrainConfig.from_dict({**preset, "name": "p"})
+        FinetuneConfig.from_yaml(tmp_path / "liste.yaml")
+    for bad in ({"name": "x" * 61}, {"name": "a\x00b"}, {"n_patches": 200_000, "crop": 1024, "mode": "rgb"},
+                {"seed": -1}, {"log_every": 0}, {"lr_decay_at": 1.5}, {"grad_clip": 0}):
+        with pytest.raises(ConfigError):
+            FinetuneConfig.from_dict(bad)
 
 
 # --- Entraînement ---------------------------------------------------------------------------
@@ -102,65 +92,51 @@ def test_schedule_et_presets():
 def test_train_checkpoint_nom_et_format(dirs, tmp_path):
     cfg = tiny(dirs)
     ckpt = loop.checkpoint_path(cfg, 7, tmp_path / "ck")
-    assert ckpt.name == "bls2017_c1_N16_lambda2048_run7.pt"
-    assert loop.checkpoint_path(cfg, None, tmp_path).name == "bls2017_c1_N16_lambda2048.pt"
-    assert loop.checkpoint_path(tiny(dirs, lmbda=0.5), 1, tmp_path).name == "bls2017_c1_N16_lambda0.5_run1.pt"
+    assert ckpt.name == ft_name(7)
+    assert loop.checkpoint_path(cfg, None, tmp_path).name == ft_name()
+    assert loop.checkpoint_path(tiny(dirs, lmbda=0.5), 1, tmp_path).name == ft_name(1, "0.5")
     calls = []
     res = run_tiny(cfg, ckpt, run_info={"job_id": 7, "name": "essai", "author": "Alice", "commit": "abc"},
                    on_metrics=lambda s, d: calls.append((s, d["kind"])))
     assert res.status == "done" and res.step == 4 and res.ckpt_path == ckpt
-    assert res.final_eval["source"] == "eval"
+    assert res.final_eval["source"] == "val" and res.roundtrip is not None
     assert ckpt.exists() and not list(ckpt.parent.glob("*.tmp-*"))
     ck = torch.load(ckpt, map_location="cpu", weights_only=True)
-    assert {"state_dict", "cfg", "history", "step", "optimizer", "run"} <= set(ck)
+    assert {"state_dict", "cfg", "history", "step", "optimizer", "aux_optimizer", "run", "parent", "pruned"} <= set(ck)
     assert ck["step"] == 4
-    assert ck["cfg"]["N"] == 16 and ck["cfg"]["lmbda"] == 2048 and "name" not in ck["cfg"]
+    assert ck["cfg"]["N"] == 16 and ck["cfg"]["lmbda"] == 0.0018 and "name" not in ck["cfg"]
     assert ck["run"]["job_id"] == 7 and ck["run"]["name"] == "essai" and ck["run"]["author"] == "Alice"
     assert ck["run"]["date"]
     h = ck["history"]
-    assert set(h) == {"step", "loss", "bpp", "psnr", "eval_step", "eval_psnr", "eval_bpp"}
+    assert set(h) == set(loop.HISTORY_KEYS)
     assert len(h["step"]) == len(h["loss"]) == len(h["bpp"]) == len(h["psnr"]) == 2
-    assert h["eval_step"] == [4] and len(h["eval_psnr"]) == len(h["eval_bpp"]) == 1
-    assert (2, "train") in calls and (4, "eval") in calls
+    assert h["eval_step"] == [0, 4] and len(h["eval_psnr"]) == len(h["eval_bpp"]) == 2
+    assert (2, "train") in calls and (0, "eval") in calls and (4, "eval") in calls
 
 
-def test_train_decouvert_par_le_banc(dirs, tmp_path, monkeypatch):
+def test_anciens_checkpoints_2017_toujours_lus_par_le_banc(tmp_path, monkeypatch):
+    """codecs/balle2017.py reste en lecture seule : checkpoints du notebook et séries de la plateforme V1."""
     ck_dir = tmp_path / "ck"
-    for lmbda, jid in ((2048, 1), (512, 2)):
-        cfg = tiny(dirs, lmbda=lmbda, steps=2, log_every=1, eval_every=2, save_every=2)
-        run_tiny(cfg, loop.checkpoint_path(cfg, jid, ck_dir),
-                 run_info={"job_id": jid, "name": "Lune LRO (été)", "author": "Bob", "commit": ""})
-    other = tiny(dirs, name="autre", steps=2, log_every=1, eval_every=2, save_every=2)
-    run_tiny(other, loop.checkpoint_path(other, 3, ck_dir),
-             run_info={"job_id": 3, "name": "autre", "author": "", "commit": ""})
+    ck_dir.mkdir()
+    torch.manual_seed(0)
+    model = Balle2017(1, 16, True)
+    cfg = {"in_ch": 1, "N": 16, "gdn_last": True, "lmbda": 2048, "steps": 2}
+    torch.save({"state_dict": model.state_dict(), "cfg": cfg, "step": 2}, ck_dir / "bls2017_c1_N16_lambda2048.pt")
+    for lam, jid in ((2048, 1), (512, 2)):
+        torch.save({"state_dict": model.state_dict(), "cfg": {**cfg, "lmbda": lam}, "step": 2,
+                    "run": {"job_id": jid, "name": "Lune LRO (été)", "author": "Bob"}},
+                   ck_dir / f"bls2017_c1_N16_lambda{lam}_run{jid}.pt")
     monkeypatch.setattr(balle2017, "CKPT_DIR", ck_dir)
     found = balle2017.codecs()
     assert len(found) == 2
+    notebook = next(c for c in found if c.series is None)
+    assert notebook.key == "balle2017-c1-n16" and notebook.levels("gris")[0].label == "λ=2048 (2 pas)"
     lune = next(c for c in found if c.series == "Lune LRO (été)")
-    assert lune.key == "balle2017-c1-n16-lune-lro-ete" and lune.label.endswith("Lune LRO (été)")
-    levels = lune.levels("gris")
-    assert [lv.label.split(" ")[0] for lv in levels] == ["λ=512", "λ=2048"]      # tri par λ croissant
-    assert "job 2" in levels[0].label and "Lune LRO (été)" in levels[0].label
-    assert len({c.key for c in found}) == 2
+    assert lune.key == "balle2017-c1-n16-lune-lro-ete"
+    assert [lv.label.split(" ")[0] for lv in lune.levels("gris")] == ["λ=512", "λ=2048"]
     img = np.clip(np.add.outer(np.arange(64), np.arange(64)) * 2, 0, 255).astype(np.uint8)
-    res = lune.run(img, levels[0], "gris", real_rate=True)
+    res = lune.run(img, lune.levels("gris")[0], "gris", real_rate=True)
     assert res.recon.shape == img.shape and res.bits > 0
-
-
-def test_checkpoint_sans_run_garde_cle_et_libelle(dirs, tmp_path, monkeypatch):
-    ck_dir = tmp_path / "ck"
-    cfg = tiny(dirs, steps=2, log_every=1, eval_every=2, save_every=2)
-    path = loop.checkpoint_path(cfg, None, ck_dir)
-    run_tiny(cfg, path)
-    ck = torch.load(path, map_location="cpu", weights_only=True)
-    del ck["run"]                                   # checkpoint du notebook
-    torch.save(ck, path)
-    monkeypatch.setattr(balle2017, "CKPT_DIR", ck_dir)
-    (codec,) = balle2017.codecs()
-    assert codec.series is None
-    assert codec.key == "balle2017-c1-n16"
-    assert codec.label == "Ballé 2017 · N=16 · gris"
-    assert codec.levels("gris")[0].label == "λ=2048 (2 pas)"
 
 
 def test_reprise_prolonge_historique(dirs, tmp_path):
@@ -182,7 +158,7 @@ def test_reprise_prolonge_historique(dirs, tmp_path):
     assert min(steps_seen) > 4                        # aucune métrique rejouée avant le pas repris
     assert after["history"]["step"][:2] == before["history"]["step"]
     assert after["history"]["step"] == [2, 4, 6, 8]
-    assert after["history"]["eval_step"] == [4, 8]
+    assert after["history"]["eval_step"] == [0, 4, 8]
 
 
 def test_reprise_refuse_checkpoint_incompatible(dirs, tmp_path):
@@ -191,8 +167,12 @@ def test_reprise_refuse_checkpoint_incompatible(dirs, tmp_path):
     run_tiny(cfg, ckpt, run_info={"job_id": 5, "name": "essai", "author": "", "commit": ""})
     with pytest.raises(ConfigError):                  # autre job
         run_tiny(tiny(dirs, steps=4), ckpt, run_info={"job_id": 6, "name": "essai", "author": "", "commit": ""})
-    with pytest.raises(ConfigError):                  # autre N
-        run_tiny(tiny(dirs, steps=4, N=24), ckpt, run_info={"job_id": 5, "name": "essai", "author": "", "commit": ""})
+    with pytest.raises(ConfigError):                  # autre λ
+        run_tiny(tiny(dirs, steps=4, lmbda=0.01), ckpt,
+                 run_info={"job_id": 5, "name": "essai", "author": "", "commit": ""})
+    with pytest.raises(ConfigError):                  # autre qualité
+        run_tiny(tiny(dirs, steps=4, quality=2), ckpt,
+                 run_info={"job_id": 5, "name": "essai", "author": "", "commit": ""})
 
 
 def test_arret_par_should_stop_sauvegarde(dirs, tmp_path):
@@ -205,7 +185,7 @@ def test_arret_par_should_stop_sauvegarde(dirs, tmp_path):
         return n["k"] >= 3                            # appelé à la fin de chaque pas
 
     res = run_tiny(cfg, ckpt, should_stop=stop, run_info={"job_id": 9, "name": "essai", "author": "", "commit": ""})
-    assert res.status == "cancelled" and res.step == 3
+    assert res.status == "cancelled" and res.step == 3 and res.roundtrip is None
     assert torch.load(ckpt, map_location="cpu", weights_only=True)["step"] == 3
 
 
@@ -220,19 +200,12 @@ def test_exception_on_metrics_ninterrompt_pas(dirs, tmp_path):
 
 
 def test_jeu_entrainement_vide_est_une_erreur_de_config(dirs, tmp_path):
-    vide = tmp_path / "vide"
-    vide.mkdir()
-    cfg = tiny(dirs, train_dir=str(vide))
-    with pytest.raises(ConfigError):
-        run_tiny(cfg, tmp_path / "x.pt")
-
-
-def test_evaluation_repli_sur_entrainement(dirs, tmp_path):
-    vide = tmp_path / "pas_d_eval"
-    vide.mkdir()
-    cfg = tiny(dirs, eval_dir=str(vide), steps=2, log_every=1, eval_every=2, save_every=2)
-    res = run_tiny(cfg, tmp_path / "a.pt")
-    assert res.final_eval["source"] == "train"
+    (config.TRAIN_DIR / "vide").mkdir()
+    d = json.loads(dirs[0].read_text(encoding="utf-8"))
+    d["train"] = ["vide"]
+    dirs[0].write_text(json.dumps(d), encoding="utf-8")
+    with pytest.raises(ConfigError, match="aucune image"):
+        run_tiny(tiny(dirs), tmp_path / "x.pt")
 
 
 # --- CLI ------------------------------------------------------------------------------------
@@ -247,7 +220,7 @@ def test_cli_config_termine_code_0_et_nom_du_fichier(dirs, tmp_path, capsys):
     yml = write_yaml(cfg, tmp_path / "mon_essai.yaml")
     out = tmp_path / "out"
     assert train_cli.main(["--config", yml, "--out", str(out), "--device", "cpu"]) == jobs.EXIT_DONE == 0
-    ckpt = out / "bls2017_c1_N16_lambda2048.pt"
+    ckpt = out / ft_name()
     assert ckpt.exists()
     ck = torch.load(ckpt, map_location="cpu", weights_only=True)
     assert ck["run"]["name"] == "mon_essai" and ck["run"]["job_id"] is None
@@ -261,11 +234,13 @@ def test_cli_config_invalide_code_2(dirs, tmp_path, capsys):
     assert train_cli.main(["--config", str(bad), "--out", str(tmp_path / "o"), "--device", "cpu"]) == jobs.EXIT_CONFIG == 2
     assert "Configuration invalide" in capsys.readouterr().err
     assert train_cli.main(["--config", str(tmp_path / "absent.yaml"), "--device", "cpu"]) == 2
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    cfg = tiny(dirs, train_dir=str(empty), steps=2)
+    cfg = tiny(dirs, split=str(tmp_path / "absent.json"), steps=2)
     assert train_cli.main(["--config", write_yaml(cfg, tmp_path / "e.yaml"), "--out", str(tmp_path / "o"),
                            "--device", "cpu"]) == 2
+    old = tmp_path / "v1.yaml"                           # ancienne configuration Ballé 2017
+    old.write_text("N: 128\nlmbda: 2048\n", encoding="utf-8")
+    assert train_cli.main(["--config", str(old), "--device", "cpu"]) == 2
+    assert "aidge-train-V1" in capsys.readouterr().err
 
 
 def test_cli_arguments_incorrects():
@@ -281,21 +256,21 @@ def test_cli_job_inconnu_ou_non_en_cours_code_2(dirs, tmp_path):
     db = tmp_path / "runs.sqlite"
     store = jobs.JobStore(db)
     assert train_cli.main(["--job-id", "99", "--db", str(db), "--device", "cpu"]) == 2
-    jid = store.submit(tiny(dirs).to_dict())             # statut queued : refusé
+    jid = store.submit(tiny(dirs).to_job())              # statut queued : refusé
     assert train_cli.main(["--job-id", str(jid), "--db", str(db), "--device", "cpu"]) == 2
 
 
 def test_cli_job_termine_et_metriques(dirs, tmp_path):
     db = tmp_path / "runs.sqlite"
     store = jobs.JobStore(db)
-    jid = store.submit(tiny(dirs, steps=4).to_dict())
+    jid = store.submit(tiny(dirs, steps=4).to_job())
     store.claim_next("w")
     out = tmp_path / "out"
     assert train_cli.main(["--job-id", str(jid), "--db", str(db), "--out", str(out), "--device", "cpu"]) == 0
     job = store.get(jid)
     assert job.status == "running"                       # le statut est écrit par le worker, jamais par train
     assert job.last_step == 4
-    assert job.ckpt_path.endswith(f"bls2017_c1_N16_lambda2048_run{jid}.pt")
+    assert job.ckpt_path.endswith(ft_name(jid))
     assert (store.job_dir(jid) / "config.yaml").exists()
     assert {m["kind"] for m in store.metrics(jid)} == {"train", "eval"}
 
@@ -303,7 +278,7 @@ def test_cli_job_termine_et_metriques(dirs, tmp_path):
 def test_cli_job_annule_avant_demarrage_code_3(dirs, tmp_path):
     db = tmp_path / "runs.sqlite"
     store = jobs.JobStore(db)
-    jid = store.submit(tiny(dirs).to_dict())
+    jid = store.submit(tiny(dirs).to_job())
     store.claim_next("w")
     store.cancel(jid)
     assert train_cli.main(["--job-id", str(jid), "--db", str(db), "--out", str(tmp_path / "o"),
@@ -500,7 +475,7 @@ def test_sauvegarde_periodique_en_echec_ne_stoppe_pas_l_entrainement(dirs, tmp_p
     appels = patch_replace(monkeypatch, lambda: bloque["v"])
 
     def on_metrics(step, data):
-        if data["kind"] == "eval":                    # évaluation finale, juste avant la sauvegarde finale
+        if data["kind"] == "eval" and step == cfg.steps:     # évaluation finale, juste avant la sauvegarde finale
             bloque["v"] = False
 
     res = run_tiny(cfg, ckpt, on_metrics=on_metrics)
@@ -525,16 +500,19 @@ import subprocess      # noqa: E402
 import sys             # noqa: E402
 import time            # noqa: E402
 
-from aidge_in_space import config      # noqa: E402
-
 LONG = dict(steps=200_000, log_every=10, eval_every=200_000, save_every=200_000)
+## Lance la CLI train avec config.TRAIN_DIR redirigé vers le dossier de test (variable AIDGE_TEST_TRAIN_DIR).
+BOOT = ("import os, sys, pathlib; from aidge_in_space import config; "
+        "config.TRAIN_DIR = pathlib.Path(os.environ['AIDGE_TEST_TRAIN_DIR']); "
+        "from aidge_in_space import train; sys.exit(train.main(sys.argv[1:]))")
 
 
 def lance_train(args, log_path, **kw):
-    """Lance python -m aidge_in_space.train ; sortie (stdout et stderr) dans log_path."""
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    """Lance la CLI train (équivalent de python -m aidge_in_space.train) ; sortie dans log_path."""
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
+               AIDGE_TEST_TRAIN_DIR=str(config.TRAIN_DIR))
     log = open(log_path, "wb")
-    proc = subprocess.Popen([sys.executable, "-m", "aidge_in_space.train", *args, "--device", "cpu"],
+    proc = subprocess.Popen([sys.executable, "-c", BOOT, *args, "--device", "cpu"],
                             cwd=str(config.ROOT), env=env, stdout=log, stderr=subprocess.STDOUT, **kw)
     proc.log_file = log
     return proc
@@ -569,7 +547,7 @@ def test_sous_processus_job_repris_par_un_autre_sort_avec_4_sans_sauvegarder(dir
     import sqlite3
     db, out = tmp_path / "runs.sqlite", tmp_path / "out"
     store = jobs.JobStore(db)
-    jid = store.submit(tiny(dirs, **LONG).to_dict())
+    jid = store.submit(tiny(dirs, **LONG).to_job())
     store.claim_next("w1")
     log = tmp_path / "t.log"
     proc = lance_train(["--job-id", str(jid), "--db", str(db), "--out", str(out)], log)
@@ -604,7 +582,7 @@ def test_sous_processus_watch_stdin_ouvert_jusqu_a_la_fin_code_0(dirs, tmp_path)
     finally:
         proc.stdin.close()
     assert rc == 0, lire(tmp_path / "t.log")
-    assert (out / "bls2017_c1_N16_lambda2048.pt").exists()
+    assert (out / ft_name()).exists()
 
 
 def test_sous_processus_watch_stdin_ferme_en_cours_code_4_avec_checkpoint(dirs, tmp_path):
@@ -623,5 +601,5 @@ def test_sous_processus_watch_stdin_ferme_en_cours_code_4_avec_checkpoint(dirs, 
         if proc.poll() is None:
             proc.kill()
     assert rc == jobs.EXIT_STOPPED == 4, lire(log)
-    ck = torch.load(out / "bls2017_c1_N16_lambda2048.pt", map_location="cpu", weights_only=True)
+    ck = torch.load(out / ft_name(), map_location="cpu", weights_only=True)
     assert 0 < ck["step"] < LONG["steps"]

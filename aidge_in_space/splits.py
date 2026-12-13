@@ -194,3 +194,21 @@ def split_images(split: Split, part: str, root=None, warn=None) -> list:
         names = ", ".join(p.name for p in gray[:5]) + (" …" if len(gray) > 5 else "")
         warn(f"ATTENTION : {len(gray)} image(s) grise(s) écartée(s) de « {part} » en RGB : {names}")
     return kept
+
+
+def splits_dir() -> Path:
+    """! @brief Dossier des fichiers de split versionnés : splits/ à la racine du dépôt (config.ROOT lu à l'appel).
+
+    @return Chemin du dossier (peut ne pas exister).
+    """
+    return Path(config.ROOT) / "splits"
+
+
+def list_splits(folder=None) -> list:
+    """! @brief Fichiers de split d'un dossier, triés par nom.
+
+    @param folder  Dossier ; None : splits_dir().
+    @return Chemins des fichiers @c *.json (liste vide si le dossier est absent).
+    """
+    folder = Path(folder) if folder is not None else splits_dir()
+    return sorted(folder.glob("*.json")) if folder.is_dir() else []
