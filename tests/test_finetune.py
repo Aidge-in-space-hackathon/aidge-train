@@ -5,6 +5,7 @@ aucun réseau (les poids CompressAI sont remplacés par des poids aléatoires ou
 Contrat : docs/conception_finetuning.md.
 """
 import json
+import os
 
 import numpy as np
 import pytest
@@ -247,7 +248,9 @@ def test_fine_tuning_depuis_compressai_adapte_au_gris(data, tmp_path, monkeypatc
     assert res.status == "done" and res.roundtrip["symboles"] > 0
     ck = torch.load(res.ckpt_path, weights_only=True)
     assert set(ck) == {"state_dict", "cfg", "history", "step", "optimizer", "aux_optimizer", "run", "parent",
-                       "pruned"}
+                       "pruned", "roundtrip"}
+    assert ck["roundtrip"]["ok"] is True and ck["roundtrip"]["symbols"] == res.roundtrip["symboles"]
+    assert isinstance(ck["roundtrip"]["bpp"], float) and ck["roundtrip"]["bpp"] > 0
     assert ck["parent"] == {"kind": "compressai", "ref": bmshj2018.URLS["bmshj2018-factorized"][1], "quality": 1}
     assert ck["pruned"] is None and ck["cfg"]["in_ch"] == 1 and ck["state_dict"]["g_a.0.weight"].shape[1] == 1
     evals = [(s, d) for s, d in seen if d["kind"] == "eval"]
@@ -276,6 +279,91 @@ def test_boucle_quelques_pas_et_controle_de_bout_en_bout(data, tmp_path, base):
         loop.roundtrip_check(model, base, img)
 
 
+def _check_model(base):
+    """Petit modèle perturbé et image texturée 96 x 96 pour le contrôle de bout en bout."""
+    model = perturb(adapt.build_model(base, *SMALL, 1)).eval()
+    rng = np.random.default_rng(1)
+    yy, xx = np.mgrid[0:96, 0:96]
+    img = np.clip(xx * 1.5 + yy * 0.8 + rng.normal(0, 15, (96, 96)), 0, 255).astype(np.uint8)
+    return model, img
+
+
+@pytest.mark.parametrize("base", ["factorized", "hyperprior"])
+def test_controle_compte_les_symboles_de_y_et_z(base):
+    model, img = _check_model(base)
+    ok = loop.roundtrip_check(model, base, img)
+    side = -(-96 // model.pad_multiple) * model.pad_multiple // 16      # côté de y après remplissage
+    n_y = SMALL[1] * side ** 2
+    assert ok["symboles_z"] == (SMALL[0] * (side // 4) ** 2 if base == "hyperprior" else 0)
+    assert ok["symboles"] == n_y + ok["symboles_z"]
+
+
+@pytest.mark.parametrize("base", ["factorized", "hyperprior"])
+def test_controle_detecte_un_symbole_de_y_modifie(base, monkeypatch):
+    """Le décodage rend un symbole de y décalé de 1 : la comparaison des symboles doit échouer."""
+    real_coding_for = loop.coding_for
+
+    class Falsified:
+        """Codage dont le décodage modifie un symbole."""
+
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def decode(self, model, data, shape):
+            y = self.inner.decode(model, data, shape).clone()
+            y.view(-1)[5] += 1
+            return y
+
+    monkeypatch.setattr(loop, "coding_for", lambda b: Falsified(real_coding_for(b)))
+    model, img = _check_model(base)
+    with pytest.raises(loop.RoundtripError, match=r"1 symbole\(s\) de y"):
+        loop.roundtrip_check(model, base, img)
+
+
+def test_controle_detecte_un_symbole_de_z_modifie(monkeypatch):
+    """Hyperprior : le z relu dans le train binaire diffère d'un symbole de celui de l'encodeur."""
+    real_decode = loop.factorized_decode
+
+    def falsified(prior, tables, data, shape):
+        z = real_decode(prior, tables, data, shape).clone()
+        z.view(-1)[0] -= 1
+        return z
+
+    monkeypatch.setattr(loop, "factorized_decode", falsified)
+    model, img = _check_model("hyperprior")
+    with pytest.raises(loop.RoundtripError, match=r"1 symbole\(s\) de z"):
+        loop.roundtrip_check(model, "hyperprior", img)
+
+
+@pytest.mark.parametrize("base", ["factorized", "hyperprior"])
+def test_controle_detecte_une_image_decodee_alteree(base, monkeypatch):
+    """Symboles intacts, mais le g_s du modèle relu altère l'image : la comparaison d'images doit échouer."""
+    real_build = loop.build_model
+
+    def altered(*args, **kw):
+        m = real_build(*args, **kw)
+        m.g_s.register_forward_hook(lambda mod, inp, out: out + 1e-3)
+        return m
+
+    monkeypatch.setattr(loop, "build_model", altered)
+    model, img = _check_model(base)
+    with pytest.raises(loop.RoundtripError, match="image décodée différente"):
+        loop.roundtrip_check(model, base, img)
+
+
+def test_controle_recadrage_centre():
+    img = np.zeros((100, 60), np.uint8)
+    img[30:70, 10:50] = 7
+    crop = loop.center_crop(img, 40)
+    assert crop.shape == (40, 40) and (crop == 7).all()
+    assert loop.center_crop(img, 512).shape == (100, 60)
+    rgb = np.zeros((20, 30, 3), np.uint8)
+    assert loop.center_crop(rgb, 16).shape == (16, 16, 3)
+
+
 def test_controle_en_echec_code_1_sans_checkpoint_final(data, tmp_path, monkeypatch):
     init = init_checkpoint(tmp_path / "init.pt")
     real_check = loop.roundtrip_check
@@ -291,6 +379,12 @@ def test_controle_en_echec_code_1_sans_checkpoint_final(data, tmp_path, monkeypa
     out = tmp_path / "ck"
     assert train_cli.main(["--config", str(yaml_path), "--out", str(out), "--device", "cpu"]) == jobs.EXIT_FAILED
     assert not list(out.glob("*.pt"))
+    tiny(data, init, save_every=1).to_yaml(yaml_path)          # checkpoints périodiques aux pas 1 et 2
+    assert train_cli.main(["--config", str(yaml_path), "--out", str(out), "--device", "cpu"]) == jobs.EXIT_FAILED
+    (left,) = out.glob("*.pt")
+    ck = torch.load(left, weights_only=True)
+    assert ck["step"] == 2 and "roundtrip" not in ck
+    assert bmshj2018.finetuned_codecs(out) == []                 # ni banc ni preuve
 
 
 def test_reprise_et_arret(data, tmp_path):
@@ -300,10 +394,12 @@ def test_reprise_et_arret(data, tmp_path):
     calls = iter([False, True])
     res = loop.train(cfg, ckpt, device=CPU, run_info={"job_id": 5}, should_stop=lambda: next(calls))
     assert res.status == "cancelled" and res.step == 2
-    assert torch.load(ckpt, weights_only=True)["step"] == 2
+    ck = torch.load(ckpt, weights_only=True)
+    assert ck["step"] == 2 and "roundtrip" not in ck             # checkpoint périodique : non vérifié
     seen = []
     res = loop.train(cfg, ckpt, device=CPU, run_info={"job_id": 5}, on_metrics=lambda s, d: seen.append((s, d)))
     assert res.status == "done" and res.step == 4
+    assert torch.load(ckpt, weights_only=True)["roundtrip"]["ok"] is True
     assert min(s for s, _ in seen) == 3 and not any(d.get("reference") for _, d in seen)   # pas de nouvelle base
     assert res.history["step"] == [1, 3, 4] and res.history["eval_step"] == [0, 4]      # pas 2 : arrêt avant le journal
     assert loop.train(cfg, ckpt, device=CPU, run_info={"job_id": 5}).status == "done"     # déjà complet
@@ -329,6 +425,11 @@ def test_series_fine_tunees_decouvertes_par_le_banc(data, tmp_path, monkeypatch)
     for jid, lam in ((3, 0.004), (4, 0.001)):
         cfg = tiny(data, init, name="Lune", lmbda=lam, steps=1, eval_every=1)
         loop.train(cfg, loop.checkpoint_path(cfg, jid, ck_dir), device=CPU, run_info={"job_id": jid})
+    # même série, mais sans contrôle de bout en bout (checkpoint périodique ou job en échec) : ignoré
+    ck = torch.load(ck_dir / loop.checkpoint_path(cfg, 4, ck_dir).name, weights_only=True)
+    del ck["roundtrip"]
+    torch.save(ck, ck_dir / "bmshj2018-factorized_c1_N16_M24_q1_lambda0.002_ft5.pt")
+    torch.save({**ck, "roundtrip": {"ok": False}}, ck_dir / "bmshj2018-factorized_c1_N16_M24_q1_lambda0.003_ft6.pt")
     monkeypatch.setattr(config, "CKPT_DIR", ck_dir)
     (codec,) = bmshj2018.finetuned_codecs()
     assert codec.modes == ("gris",) and codec.in_ch == 1 and (codec.N, codec.M) == SMALL
@@ -338,6 +439,27 @@ def test_series_fine_tunees_decouvertes_par_le_banc(data, tmp_path, monkeypatch)
     res = codec.run(img, levels[0], "gris")
     assert res.recon.shape == img.shape and res.info["décodage exact"] and "note" not in res.info
     assert codec.key in {c.key for c in bmshj2018.codecs()}
+
+
+def test_decouverte_en_cache_par_date_de_modification(data, tmp_path, monkeypatch):
+    """Un checkpoint inchangé n'est pas relu ; réécrit (date ou taille changée), il l'est."""
+    init = init_checkpoint(tmp_path / "init.pt")
+    ck_dir = tmp_path / "ck"
+    cfg = tiny(data, init, steps=1, eval_every=1)
+    path = loop.checkpoint_path(cfg, 1, ck_dir)
+    loop.train(cfg, path, device=CPU, run_info={"job_id": 1})
+    loads = []
+    real_load = torch.load
+    monkeypatch.setattr(bmshj2018.torch, "load", lambda *a, **k: loads.append(k) or real_load(*a, **k))
+    assert len(bmshj2018.finetuned_codecs(ck_dir)) == 1
+    assert len(bmshj2018.finetuned_codecs(ck_dir)) == 1
+    assert len(loads) == 1 and loads[0].get("mmap") is True and loads[0].get("weights_only") is True
+    ck = real_load(path, weights_only=True)
+    del ck["roundtrip"]
+    torch.save(ck, path)
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
+    assert bmshj2018.finetuned_codecs(ck_dir) == [] and len(loads) == 2
 
 
 def test_export_onnx_d_un_checkpoint_fine_tune(data, tmp_path):

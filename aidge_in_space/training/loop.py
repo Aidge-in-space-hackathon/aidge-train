@@ -27,6 +27,7 @@ from PIL import Image
 from .. import config as paths
 from .. import metrics
 from ..codecs.base import HEADER, MAGIC, VERSION
+from ..coding import factorized_decode
 from ..images import convert, from_tensor, to_tensor
 from ..nn import SCALE_BOUND, gaussian_likelihood, lower_bound
 from ..splits import load_split, split_images, validate_split
@@ -47,7 +48,7 @@ REPLACE_RETRIES, REPLACE_DELAY_S = 10, 0.5
 RESUME_KEYS = ("base", "quality", "mode", "lmbda", "init_from", "N", "M")
 ## Nombre maximal d'images de validation évaluées (les premières, triées) : borne le temps de chaque évaluation.
 MAX_VAL_IMAGES = 24
-## Côté maximal de l'image du contrôle de bout en bout (recadrée en haut à gauche) : borne la durée du codage.
+## Côté maximal de l'image du contrôle de bout en bout (recadrage centré) : borne la durée du codage.
 ROUNDTRIP_MAX_SIDE = 512
 
 
@@ -252,19 +253,49 @@ def evaluate(model, base: str, images: list, device, mode: str, real: bool = Fal
     return out
 
 
+def center_crop(image: np.ndarray, max_side: int) -> np.ndarray:
+    """! @brief Recadrage centré à @p max_side de côté au plus (un coin d'image est souvent uniforme).
+
+    @param image     Image H x W ou H x W x C.
+    @param max_side  Côté maximal.
+    @return Vue recadrée de @p image (inchangée si elle tient déjà dans @p max_side).
+    """
+    H, W = image.shape[:2]
+    h, w = min(H, max_side), min(W, max_side)
+    top, left = (H - h) // 2, (W - w) // 2
+    return image[top:top + h, left:left + w]
+
+
+def _compare_symbols(ref: torch.Tensor, dec: torch.Tensor, what: str) -> None:
+    """! @brief Vérifie que les symboles décodés @p dec sont exactement ceux de l'encodeur @p ref.
+
+    @param ref   Symboles de l'encodeur.
+    @param dec   Symboles relus dans le train binaire.
+    @param what  Nom du latent dans le message (@c "y" ou @c "z").
+    @throws RoundtripError si la forme ou un symbole diffère.
+    """
+    if dec.shape != ref.shape:
+        raise RoundtripError(f"contrôle de bout en bout : symboles de {what} décodés de forme {tuple(dec.shape)} "
+                             f"au lieu de {tuple(ref.shape)}")
+    if not torch.equal(dec, ref):
+        raise RoundtripError(f"contrôle de bout en bout : {int((dec != ref).sum())} symbole(s) de {what} décodé(s) "
+                             f"sur {ref.numel()} différent(s) de ceux de l'encodeur")
+
+
 @torch.no_grad()
 def roundtrip_check(model, base: str, image: np.ndarray, max_side: int = ROUNDTRIP_MAX_SIDE) -> dict:
     """! @brief Contrôle de bout en bout du train binaire (docs/conception_finetuning.md, § 2, décision 2).
 
     Sur CPU : codage arithmétique réel de l'image avec le modèle (tables recalculées), train binaire complet
     (en-tête du codec compris), puis décodage de ce seul train binaire par un modèle reconstruit depuis le
-    @c state_dict (ce que le sol relira dans le checkpoint). Les symboles décodés doivent être exactement
-    round(y - médiane), et l'image décodée exactement g_s(ŷ) du modèle encodeur.
+    @c state_dict (ce que le sol relira dans le checkpoint). Les symboles décodés de y doivent être exactement
+    round(y - médiane) (médiane nulle pour l'hyperprior) ; pour l'hyperprior, ceux de z aussi, exactement
+    round(z - médiane) ; et l'image décodée doit être exactement g_s(ŷ) du modèle encodeur.
     @param model     Modèle (non modifié : le contrôle travaille sur des copies CPU).
     @param base      @c "factorized" ou @c "hyperprior".
-    @param image     Image uint8 de validation (recadrée à @p max_side de côté au plus).
+    @param image     Image uint8 de validation (recadrage centré à @p max_side de côté au plus).
     @param max_side  Côté maximal de l'image codée.
-    @return Dictionnaire @c bits, @c bpp, @c symboles, @c echappements.
+    @return Dictionnaire @c bits, @c bpp, @c symboles (y et z), @c symboles_z, @c echappements.
     @throws RoundtripError si le codage ou le décodage échoue, ou si un symbole ou un pixel diffère.
     """
     enc_model = copy.deepcopy(model).cpu().eval()
@@ -273,8 +304,9 @@ def roundtrip_check(model, base: str, image: np.ndarray, max_side: int = ROUNDTR
     dec_model.load_state_dict(enc_model.state_dict())
     dec_model.eval()
     coding = coding_for(base)
-    x = to_tensor(image[:max_side, :max_side])
+    x = to_tensor(center_crop(image, max_side))
     H, W = x.shape[-2:]
+    hyper = base == "hyperprior"
     try:
         y = enc_model.g_a(_pad(x, enc_model.pad_multiple))
         enc = coding.encode(enc_model, y, True)
@@ -285,25 +317,39 @@ def roundtrip_check(model, base: str, image: np.ndarray, max_side: int = ROUNDTR
             raise RoundtripError("en-tête du train binaire illisible")
         m, d = dec_model.pad_multiple, dec_model.downsampling
         shape = (1, dec_model.M, math.ceil(H2 / m) * m // d, math.ceil(W2 / m) * m // d)
-        y_dec = coding.decode(dec_model, stream[hs:], shape)
-        med = (enc_model.entropy_bottleneck.medians() if base == "factorized"
-               else torch.zeros(enc_model.M)).view(1, -1, 1, 1)
-        sym_ref, sym_dec = torch.round(y - med), torch.round(y_dec - med)
+        payload = stream[hs:]
+        y_dec = coding.decode(dec_model, payload, shape)
+        if hyper:
+            sym_ref, sym_dec = torch.round(y), torch.round(y_dec)
+            z = enc_model.h_a(torch.abs(y))
+            med_ref = enc_model.entropy_bottleneck.medians().view(1, -1, 1, 1)
+            med_dec = dec_model.entropy_bottleneck.medians().view(1, -1, 1, 1)
+            n_z = struct.unpack(">I", payload[:4])[0]
+            z_shape = (1, dec_model.N, shape[2] // 4, shape[3] // 4)
+            z_dec = factorized_decode(dec_model.entropy_bottleneck, coding.tables(dec_model),
+                                      payload[4:4 + n_z], z_shape)
+            zsym_ref, zsym_dec = torch.round(z - med_ref), torch.round(z_dec - med_dec)
+        else:
+            med_ref = enc_model.entropy_bottleneck.medians().view(1, -1, 1, 1)
+            med_dec = dec_model.entropy_bottleneck.medians().view(1, -1, 1, 1)
+            sym_ref, sym_dec = torch.round(y - med_ref), torch.round(y_dec - med_dec)
         x_ref = enc_model.g_s(enc["y_hat"])[..., :H, :W]
         x_dec = dec_model.g_s(y_dec)[..., :H2, :W2]
     except RoundtripError:
         raise
     except Exception as e:
         raise RoundtripError(f"contrôle de bout en bout : codage ou décodage impossible ({e})") from e
-    if sym_dec.shape != sym_ref.shape or not torch.equal(sym_dec, sym_ref):
-        n = int((sym_dec != sym_ref).sum()) if sym_dec.shape == sym_ref.shape else sym_ref.numel()
-        raise RoundtripError(f"contrôle de bout en bout : {n} symbole(s) décodé(s) sur {sym_ref.numel()} différent(s) "
-                             f"de round(y - médiane)")
-    if not torch.equal(x_dec, x_ref):
-        raise RoundtripError(f"contrôle de bout en bout : image décodée différente de g_s(ŷ) "
-                             f"(écart max {(x_dec - x_ref).abs().max().item():.3g})")
+    n_z = 0
+    if hyper:
+        _compare_symbols(zsym_ref, zsym_dec, "z")
+        n_z = int(zsym_ref.numel())
+    _compare_symbols(sym_ref, sym_dec, "y")
+    if x_dec.shape != x_ref.shape or not torch.equal(x_dec, x_ref):
+        gap = (x_dec - x_ref).abs().max().item() if x_dec.shape == x_ref.shape else float("nan")
+        raise RoundtripError(f"contrôle de bout en bout : image décodée différente de g_s(ŷ) (écart max {gap:.3g})")
     bits = 8 * len(stream)
-    return {"bits": bits, "bpp": bits / (H * W), "symboles": int(sym_ref.numel()), "echappements": int(enc["n_esc"])}
+    return {"bits": bits, "bpp": bits / (H * W), "symboles": int(sym_ref.numel()) + n_z, "symboles_z": n_z,
+            "echappements": int(enc["n_esc"])}
 
 
 # ---------------------------------------------------------------- données
@@ -323,14 +369,16 @@ def build_patch_bank(paths_: list, n_patches: int, crop: int, in_ch: int, device
     aléatoire entre max(crop / min(w, h), 0,3) et 0,75 ; une image dont un côté est inférieur à @p crop est
     agrandie à @p crop ; entre les deux, elle est gardée telle quelle. Puis plusieurs recadrages aléatoires
     (n_patches / nombre d'images chacune). Si le jeu compte plus d'images que de patchs, @p n_patches chemins
-    sont tirés au hasard (reproductible avec @p seed) avant tout décodage : la banque ne dépasse jamais
-    @p n_patches patchs. Les images à plus de 8 bits sont mises à l'échelle (to_8bit).
+    sont tirés au hasard avant tout décodage : la banque ne dépasse jamais @p n_patches patchs. Avec @p seed,
+    tous les tirages (chemins, facteurs, recadrages) viennent d'un générateur propre à graine fixe : la banque
+    ne dépend pas de l'état global de random, et une reprise retrouve la même. Les images à plus de 8 bits
+    sont mises à l'échelle (to_8bit).
     @param paths_      Chemins des images.
     @param n_patches   Nombre de patchs visé (borne haute de la banque).
     @param crop        Côté des patchs.
     @param in_ch       1 (gris) ou 3 (RGB).
     @param device      Device de la banque.
-    @param seed        Graine du tirage des chemins (défaut : générateur global de random).
+    @param seed        Graine de tous les tirages (défaut : générateur global de random).
     @param stats       Si fourni, reçoit le nombre d'images converties dans @c stats["converted"] et
                        l'avertissement 16 bits est laissé à l'appelant ; sinon il est écrit ici.
     @return Tenseur uint8 (n, C, crop, crop) sur @p device.
@@ -338,8 +386,9 @@ def build_patch_bank(paths_: list, n_patches: int, crop: int, in_ch: int, device
     """
     if not paths_:
         raise ConfigError("aucune image d'entraînement")
+    rng = random.Random(seed) if seed is not None else random
     if len(paths_) > n_patches:
-        paths_ = (random.Random(seed) if seed is not None else random).sample(list(paths_), n_patches)
+        paths_ = rng.sample(list(paths_), n_patches)
     base, extra = divmod(n_patches, len(paths_))     # répartition exacte : n_patches au total, jamais plus
     converted = 0
     patches, t0 = [], time.time()
@@ -355,7 +404,7 @@ def build_patch_bank(paths_: list, n_patches: int, crop: int, in_ch: int, device
         w, h = img.size
         f_min = crop / min(w, h)
         if f_min <= 0.75:                       # un facteur aléatoire par image, puis plusieurs recadrages
-            f = random.uniform(max(f_min, 0.3), 0.75)
+            f = rng.uniform(max(f_min, 0.3), 0.75)
             img = img.resize((max(crop, round(w * f)), max(crop, round(h * f))), Image.BICUBIC)
         elif f_min > 1:
             img = img.resize((max(w, crop), max(h, crop)), Image.BICUBIC)
@@ -363,7 +412,7 @@ def build_patch_bank(paths_: list, n_patches: int, crop: int, in_ch: int, device
         arr = arr[None] if arr.ndim == 2 else arr.transpose(2, 0, 1)
         H, W = arr.shape[1:]
         for _ in range(base + (i < extra)):
-            y0, x0 = random.randint(0, H - crop), random.randint(0, W - crop)
+            y0, x0 = rng.randint(0, H - crop), rng.randint(0, W - crop)
             patches.append(arr[:, y0:y0 + crop, x0:x0 + crop].copy())
     if not patches:
         raise ConfigError("aucune image d'entraînement lisible")
@@ -466,7 +515,8 @@ def checkpoint_path(cfg: FinetuneConfig, job_id=None, ckpt_dir=None) -> Path:
 
 
 def save_checkpoint(path: Path, model, optimizer, aux_optimizer, cfg: FinetuneConfig, history: dict, step: int,
-                    run_info: dict, parent: dict | None = None, pruned: dict | None = None) -> Path:
+                    run_info: dict, parent: dict | None = None, pruned: dict | None = None,
+                    roundtrip: dict | None = None) -> Path:
     """! @brief Écrit un checkpoint de façon atomique (fichier temporaire puis os.replace).
 
     Le contenu est relisible avec torch.load(weights_only=True). Sous Windows, os.replace est
@@ -482,6 +532,9 @@ def save_checkpoint(path: Path, model, optimizer, aux_optimizer, cfg: FinetuneCo
     @param run_info       Clé @c run (sans @c date, ajoutée ici).
     @param parent         Clé @c parent (@c kind, @c ref, @c quality).
     @param pruned         Clé @c pruned (@c N, @c M, @c kept, @c from), ou None.
+    @param roundtrip      Résultat d'un roundtrip_check() réussi : écrit la clé @c roundtrip
+                          (@c ok, @c bpp, @c symbols), que seul le checkpoint final vérifié porte et que le
+                          banc d'essai exige ; None (checkpoint périodique) : pas de clé.
     @return @p path.
     @throws PermissionError si le remplacement échoue après toutes les tentatives.
     """
@@ -495,6 +548,8 @@ def save_checkpoint(path: Path, model, optimizer, aux_optimizer, cfg: FinetuneCo
             "history": {k: list(v) for k, v in history.items()}, "step": int(step),
             "optimizer": optimizer.state_dict(), "aux_optimizer": aux_optimizer.state_dict(), "run": run,
             "parent": parent, "pruned": pruned}
+    if roundtrip is not None:
+        data["roundtrip"] = {"ok": True, "bpp": float(roundtrip["bpp"]), "symbols": int(roundtrip["symboles"])}
     tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
     try:
         torch.save(data, tmp)
@@ -621,7 +676,7 @@ def train(cfg: FinetuneConfig, ckpt_path: Path, *, run_info: dict | None = None,
     Déroulement (docs/conception_finetuning.md, § 6) : données du split, modèle de départ (ou reprise),
     évaluation au pas 0 (métrique @c eval avec @c "reference": @c "base"), boucle à deux optimiseurs, puis
     journal, évaluation et sauvegarde périodiques ; au dernier pas, débit réel, contrôle de bout en bout
-    du train binaire, puis checkpoint final. @p should_stop est appelé à la fin de chaque pas sauf le dernier ;
+    du train binaire, puis checkpoint final (seul à porter la clé @c roundtrip). @p should_stop est appelé à la fin de chaque pas sauf le dernier ;
     s'il renvoie vrai, le checkpoint est sauvegardé au pas courant. Un checkpoint déjà complet est rendu tel
     quel (statut @c "done", sans évaluation).
     @param cfg          Configuration.
@@ -698,10 +753,14 @@ def train(cfg: FinetuneConfig, ckpt_path: Path, *, run_info: dict | None = None,
             except Exception as e:
                 _warn_callback(step, e)
 
-    def save(step, fatal=True):
-        """! @brief Sauvegarde le checkpoint au pas donné ; si @p fatal est faux, un échec est signalé puis ignoré."""
+    def save(step, fatal=True, verified=None):
+        """! @brief Sauvegarde le checkpoint au pas donné ; si @p fatal est faux, un échec est signalé puis ignoré.
+
+        @p verified : résultat du contrôle de bout en bout (checkpoint final seulement), écrit dans la clé
+        @c roundtrip.
+        """
         try:
-            save_checkpoint(ckpt_path, model, opt, aux_opt, cfg, hist, step, run_info, parent, pruned)
+            save_checkpoint(ckpt_path, model, opt, aux_opt, cfg, hist, step, run_info, parent, pruned, verified)
         except OSError as e:
             if fatal:
                 raise
@@ -787,7 +846,7 @@ def train(cfg: FinetuneConfig, ckpt_path: Path, *, run_info: dict | None = None,
             _say(f"Contrôle de bout en bout réussi : {roundtrip['symboles']} symboles identiques, "
                  f"image décodée identique ({roundtrip['bpp']:.4f} bpp).")
         if step % cfg.save_every == 0 or last:
-            save(step, fatal=last)
+            save(step, fatal=last, verified=roundtrip)
     if status == "done":
         _say(f"Terminé en {(time.time() - t0) / 60:.1f} min : {ckpt_path}")
     return TrainResult(status, step, ckpt_path, hist, final_eval, roundtrip)
