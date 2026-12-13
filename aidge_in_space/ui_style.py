@@ -81,7 +81,7 @@ CSS = """
 """
 
 ## Les étapes affichées dans l'en-tête : (nom de l'onglet, ce qu'on y fait).
-STEPS = (("1. Entraîner", "créer un modèle"), ("2. Suivre", "voir où il en est"),
+STEPS = (("1. Fine-tuner", "spécialiser un modèle"), ("2. Suivre", "voir où il en est"),
          ("3. Tester", "le juger sur une image"), ("4. Valider", "le mesurer face à JPEG"),
          ("5. Optimisation Aidge", "le préparer pour la carte"))
 

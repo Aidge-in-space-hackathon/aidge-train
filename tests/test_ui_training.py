@@ -528,7 +528,7 @@ def test_job_onnx_file(store, tmp_path):
     model = Balle2017(1, 16, True).eval()
     torch.save({"state_dict": model.state_dict(), "cfg": {"in_ch": 1, "N": 16, "gdn_last": True}}, ckpt)
     path = ui.job_onnx_file(store, jid)
-    assert path.endswith("modele_run1_encodeur.onnx") and str(store.job_dir(jid)) in path
+    assert Path(path) == tmp_path / "onnx" / "modele_run1_encodeur.onnx"     # sous le dossier servi par Gradio
     # Taille libre : une autre taille que celle de l'export, même résultat que PyTorch.
     x = np.random.default_rng(0).random((1, 1, 48, 80), dtype=np.float32)
     sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
@@ -543,7 +543,7 @@ def test_job_onnx_file(store, tmp_path):
     os.utime(ckpt, (later, later))
     ui.job_onnx_file(store, jid)
     assert Path(path).stat().st_mtime_ns != mtime
-    assert not [p for p in store.job_dir(jid).iterdir() if p.name.endswith(".tmp")]
+    assert not [p for p in (tmp_path / "onnx").iterdir() if p.name.endswith(".tmp")]
 
 
 def test_worker_banner(store):
@@ -573,7 +573,7 @@ def test_app_build_contient_les_onglets(store, tmp_path, monkeypatch):
     demo = app.build()
     assert isinstance(demo, gr.Blocks)
     labels = {getattr(b, "label", None) for b in demo.blocks.values() if isinstance(b, gr.Tab)}
-    assert labels == {"1. Entraîner", "2. Suivre", "3. Tester", "4. Valider", "5. Optimisation Aidge"}
+    assert labels == {"1. Fine-tuner", "2. Suivre", "3. Tester", "4. Valider", "5. Optimisation Aidge"}
     ids = {getattr(b, "id", None) for b in demo.blocks.values() if isinstance(b, gr.Tab)}
     assert ids == {"entrainement", "suivi", "tester", "valider", "optimisation"}
 
@@ -1052,3 +1052,68 @@ def test_extract_tar_limites_et_archive_illisible(tmp_path):
     bad.write_bytes(b"pas une archive")
     with pytest.raises(ValueError, match="illisible"):
         ui.extract_tar(bad, dest, 1000)
+
+
+# --- onglet Fine-tuner : récupération, ligne de base, historique ---------------------------------
+
+def test_recuperation_demande_un_checkpoint(store, train_dir, tmp_path):
+    label = ui.RECOVERY_PRESET
+    assert ui.needs_init_from(label) and not ui.needs_init_from("Personnalisé") and not ui.needs_init_from(None)
+    v = ui.preset_values(label)
+    assert v["steps"] == 5000 and v["lr"] == 5e-5
+    with pytest.raises(ValueError, match="fine-tuné de départ"):
+        launch(store, train_dir, preset=label, lambdas=[])
+    (jid,) = launch(store, train_dir, preset=label, lambdas=[], init_from="outputs/checkpoints/bmshj2018-x_ft1.pt")
+    assert store.get(jid).config["init_from"].endswith("bmshj2018-x_ft1.pt")
+    (other,) = launch(store, train_dir, init_from="ignoré", lambdas=[])          # hors récupération : ignoré
+    assert not store.get(other).config.get("init_from")
+
+
+def test_finetuned_choices(tmp_path):
+    for n in ("bmshj2018-factorized-q1_ft3.pt", "bls2017_c1_N128.pt", "bmshj2018-hyperprior-q2_ft1.pt"):
+        (tmp_path / n).write_bytes(b"x")
+    names = [n for n, _ in ui.finetuned_choices(tmp_path)]
+    assert names == ["bmshj2018-factorized-q1_ft3.pt", "bmshj2018-hyperprior-q2_ft1.pt"]
+    assert ui.finetuned_choices(tmp_path / "absent") == []
+
+
+def test_echelle_de_debit_cree_une_serie(store, train_dir):
+    ids = launch(store, train_dir, preset="Échelle de débit minimal (5 modèles)", lambdas=[0.5])
+    assert len(ids) == 5 and {store.get(i).name for i in ids} == {"lune-lro"}
+
+
+def test_ligne_du_modele_de_base():
+    metrics = [{"kind": "train", "step": 1, "loss": 1.0, "bpp": 0.5, "psnr": 20.0},
+               {"kind": "eval", "step": 0, "bpp": 0.4, "psnr": 25.0, "ms_ssim": 0.9, "reference": "base", "source": "val"},
+               {"kind": "eval", "step": 10, "bpp": 0.3, "psnr": 27.0, "ms_ssim": 0.95, "source": "val"}]
+    ev, base = ui.split_eval(metrics)
+    assert [m["step"] for m in ev] == [10] and base["psnr"] == 25.0
+    fig = ui._curves(metrics)
+    assert len(fig.axes) == 4                                        # perte, débit, PSNR, MS-SSIM
+    for ax in fig.axes[1:]:
+        assert any(line.get_label() == ui.BASE_LINE_LABEL for line in ax.lines)
+    assert not any(line.get_label() == ui.BASE_LINE_LABEL for line in fig.axes[0].lines)
+    sans = ui._curves([m for m in metrics if m["kind"] == "train"])
+    assert len(sans.axes) == 3
+    no_ssim = [{**m, "ms_ssim": None} if m["kind"] == "eval" else m for m in metrics]
+    assert len(ui._curves(no_ssim).axes) == 3
+
+
+def legacy_job(store):
+    """Job sans clé base : un ancien entraînement Ballé 2017."""
+    jid = store.submit({"name": "ancien", "author": "", "in_ch": 1, "N": 8, "lmbda": 2048, "steps": 10})
+    store.cancel(jid)
+    return jid
+
+
+def test_historique_lisible_et_non_relancable(store):
+    jid = legacy_job(store)
+    assert ui.LEGACY_LABEL in ui.jobs_table(store)["nom"].iloc[0]
+    assert ui.LEGACY_LABEL in ui.job_choices(store)[0][0]
+    fig, _, summary = ui.job_details(store, jid)
+    assert fig is not None and ui.LEGACY_LABEL in summary
+    with pytest.raises(ValueError, match="historique"):
+        ui.requeue_job(store, jid)
+    assert store.get(jid).status == "cancelled"
+    new = store.submit(job_config(name="neuf"))
+    assert ui.LEGACY_LABEL not in ui.job_title(store.get(new))

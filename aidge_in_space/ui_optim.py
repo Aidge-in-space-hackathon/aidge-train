@@ -143,7 +143,7 @@ def sources_hint(sources):
     @return Texte Markdown.
     """
     if not sources:
-        return ("**Aucun modèle Ballé 2017 entraîné n'est disponible.** Entraînez-en un dans **1. Entraîner** (ou copiez un "
+        return ("**Aucun modèle Ballé 2017 entraîné n'est disponible.** Fine-tunez-en un dans **1. Fine-tuner** (ou copiez un "
                 "`.pt` dans `outputs/checkpoints/`) : il apparaîtra ici à la prochaine ouverture de l'onglet.")
     return ("Un job par modèle coché. Cochez plusieurs λ du même entraînement pour obtenir une courbe, et au moins 4 pour "
             "un BD-rate.")
@@ -156,7 +156,7 @@ def calibration_hint(datasets):
     @return Texte Markdown.
     """
     if not datasets:
-        return ("**Aucun jeu d'images dans `data/train/`.** Ajoutez-en un dans **1. Entraîner**, section « Ajouter des "
+        return ("**Aucun jeu d'images dans `data/train/`.** Ajoutez-en un dans **1. Fine-tuner**, section « Ajouter des "
                 "images » (le jeu DFKI lunaire est le plus proche du rover).")
     return "Aidge observe ces images pour régler les entiers : prenez-les proches de ce que verra le rover."
 
