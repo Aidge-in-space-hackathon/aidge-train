@@ -369,6 +369,24 @@ def run_proof_preset(mode, floor, ref, metric, progress=gr.Progress()):
         + (_round(table, 3),)
 
 
+def minimal_view(names, floor_metric, floor):
+    """! @brief Vue « débit minimal » des campagnes affichées.
+
+    @param names         Noms des campagnes (campagne de banc ou preuve, rechargées depuis leur CSV).
+    @param floor_metric  @c psnr ou @c ms_ssim_db.
+    @param floor         Seuil de qualité en dB (défaut de la métrique si vide).
+    @return Couple (phrase de verdict Markdown, tableau).
+    """
+    agg = bench.aggregate(bench.load_runs(names or []))
+    table, verdict = proof.minimal_rate_table(agg, floor_metric, floor)
+    return verdict, _round(table, 4)
+
+
+def floor_defaults(floor_metric):
+    """! @brief Seuil proposé quand on change la métrique du plancher (28 dB en PSNR, 15 dB en MS-SSIM)."""
+    return proof.FLOOR_METRICS[floor_metric][2]
+
+
 def show_runs(names, ref, metric):
     """! @brief Affiche une ou plusieurs campagnes enregistrées.
 
@@ -735,9 +753,11 @@ def build(host=None):
                                                     "sur PC.")
                             b_real = gr.Checkbox(value=True, label="Débit réel (codeur arithmétique, plus lent)",
                                                  info="Décochez pour accélérer une grosse campagne.")
-                            b_floor = gr.Number(value=proof.QUALITY_FLOOR_DB, label="Plancher de qualité (PSNR, dB)",
-                                                info="Utilisé par la preuve de compression : débit minimal qui "
-                                                "atteint cette qualité.")
+                            b_fmetric = gr.Radio([("PSNR", "psnr"), ("MS-SSIM (dB)", "ms_ssim_db")], value="psnr",
+                                                 label="Le plancher porte sur")
+                            b_floor = gr.Number(value=proof.QUALITY_FLOOR_DB, label="Plancher de qualité (dB)",
+                                                info="Débit minimal qui atteint cette qualité (28 dB en PSNR, "
+                                                "15 dB en MS-SSIM par défaut).")
                     with gr.Column(scale=5, min_width=340):
                         with ui_style.card("Résultats", "Sur les courbes, le meilleur codec est le plus **en haut à "
                                            "gauche** : plus de qualité pour moins de bits."):
@@ -747,6 +767,11 @@ def build(host=None):
                                 fig_ssim = gr.Plot(label="MS-SSIM")
                             bd = gr.Dataframe(label="BD-rate (négatif = moins de bits que la référence à qualité "
                                               "égale)", headers=["courbe", "BD-rate (%)"])
+                            min_md = gr.Markdown()
+                            min_df = gr.Dataframe(label="Débit minimal au plancher de qualité (★ = série gagnante)",
+                                                  wrap=True)
+                            with gr.Accordion("Comment lire ce tableau", open=False):
+                                gr.Markdown(proof.MINIMAL_HELP)
                             proof_df = gr.Dataframe(label="Preuve de compression : taux au plancher et BD-rate contre "
                                                     "JPEG 2000 et contre le modèle de base (négatif = moins de bits)",
                                                     wrap=True)
@@ -760,10 +785,16 @@ def build(host=None):
                             csv_file = gr.File(label="CSV de la campagne")
                 b_dataset.change(lambda d: gr.update(**image_count_slider(len(image_choices(d)))), b_dataset, b_n)
                 show_outputs = [fig_psnr, fig_ssim, fig_time, bd, agg_table, ref, csv_file]
+                min_inputs, min_outputs = [runs, b_fmetric, b_floor], [min_md, min_df]
                 b_go.click(run_benchmark, [b_dataset, b_n, mode, b_keys, b_points, b_backend, b_real, b_name, ref,
-                                           metric], [b_status, runs] + show_outputs, api_name="benchmark")
+                                           metric], [b_status, runs] + show_outputs, api_name="benchmark"
+                           ).then(minimal_view, min_inputs, min_outputs, api_visibility="private")
                 b_proof.click(run_proof_preset, [mode, b_floor, ref, metric], [b_status, runs] + show_outputs + [proof_df],
-                              api_name="proof")
+                              api_name="proof").then(minimal_view, min_inputs, min_outputs, api_visibility="private")
+                b_fmetric.input(floor_defaults, b_fmetric, b_floor).then(minimal_view, min_inputs, min_outputs,
+                                                                         api_visibility="private")
+                b_floor.input(minimal_view, min_inputs, min_outputs, api_visibility="private")
+                runs.input(minimal_view, min_inputs, min_outputs, api_visibility="private")
                 for comp in (runs, ref, metric):      # .input : seulement les actions de l'utilisateur
                     comp.input(show_runs, [runs, ref, metric], show_outputs)
 
