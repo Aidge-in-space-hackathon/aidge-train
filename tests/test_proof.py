@@ -96,3 +96,25 @@ def test_run_proof_one_campaign_per_dataset(monkeypatch, tmp_path):
     assert camps == ["preuve_lunaire_rgb", "preuve_kodak_rgb"]
     assert seen == [("preuve_lunaire_rgb", True, 24), ("preuve_kodak_rgb", True, 1)]
     assert len(table) == 2 and errors == ["lunaire : boum", "kodak : boum"]
+
+
+def test_pick_datasets_prefix_matches_split_test_sets():
+    names = proof.pick_datasets(["kodak", "autre", "lunaire-gris-v1 (test)"])
+    assert names == ["lunaire-gris-v1 (test)", "autre", "kodak"]
+
+
+def test_split_test_sets_become_bench_datasets(tmp_path, monkeypatch):
+    import json
+    from PIL import Image
+    from aidge_in_space import config, images
+    for d in ("a", "b", "c"):
+        (tmp_path / "data" / "train" / "site" / d).mkdir(parents=True)
+    Image.new("L", (32, 32), 128).save(tmp_path / "data" / "train" / "site" / "c" / "x.png")
+    (tmp_path / "splits").mkdir()
+    (tmp_path / "splits" / "lunaire-t.json").write_text(json.dumps(
+        {"name": "lunaire-t", "mode": "gris", "train": ["site/a"], "val": ["site/b"], "test": ["site/c"]}))
+    (tmp_path / "splits" / "casse.json").write_text("{pas du json")
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(config, "TRAIN_DIR", tmp_path / "data" / "train")
+    sets = images.split_test_sets()
+    assert list(sets) == ["lunaire-t (test)"] and [p.name for p in sets["lunaire-t (test)"]] == ["x.png"]

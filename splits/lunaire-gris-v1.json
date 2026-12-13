@@ -1,0 +1,7 @@
+{
+  "name": "lunaire-gris-v1",
+  "mode": "gris",
+  "train": ["change3-pcam/station-0005", "change3-pcam/station-0006"],
+  "val": ["change3-pcam/station-0007"],
+  "test": ["change3-pcam/station-0008"]
+}

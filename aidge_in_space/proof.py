@@ -33,13 +33,16 @@ QUALITIES = {"psnr": "PSNR", "ms_ssim_db": "MS-SSIM"}
 def pick_datasets(available, preferred=PROOF_DATASETS):
     """! @brief Jeux de la preuve parmi ceux qui existent.
 
-    Les jeux préférés présents d'abord (dans l'ordre), puis les autres jeux sauf Kodak ; Kodak est
+    Les jeux préférés présents d'abord (dans l'ordre ; un nom préféré retient aussi les jeux qui commencent
+    par lui, comme les ensembles de test des splits lunaires), puis les autres jeux sauf Kodak ; Kodak est
     toujours le dernier, en second jeu de comparaison.
     @param available  Noms des jeux disponibles (clés de images.datasets()).
     @param preferred  Noms voulus, dans l'ordre.
     @return Liste de noms sans doublon, Kodak en dernier.
     """
-    names = [n for n in preferred if n in available]
+    names = []
+    for want in preferred:                     # nom exact, ou préfixe (« lunaire-gris-v1 (test) »)
+        names += sorted(n for n in available if (n == want or n.startswith(want)) and n not in names)
     names += [n for n in available if n not in names and n != "kodak"]
     if "kodak" in available and "kodak" not in names:
         names.append("kodak")
