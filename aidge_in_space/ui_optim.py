@@ -687,6 +687,37 @@ def done_optim_jobs(store):
     return {j.id for j in visible_jobs(store, "optim") if j.status == "done"}
 
 
+def build_budget_section(o_sources):
+    """! @brief Section « Budget mémoire » : tient-il dans la DDR et la BRAM ? (bloc séparé, appelé par build_tab()).
+
+    @param o_sources  CheckboxGroup des modèles cochés à l'étape 1.
+    """
+    from .optim import budget
+
+    def compute(checkpoints, ddr, bram):
+        """! @brief Adaptateur : tableau et verdict, erreur de budget en message simple."""
+        try:
+            rows, verdict = budget.budget_for_sources(checkpoints, list_sources(), ddr, bram)
+        except ValueError as e:
+            raise gr.Error(str(e))
+        return rows, verdict
+
+    with ui_style.card("Budget mémoire", "Calcul instantané, sans lancer Aidge : la mémoire de la carte suffit-elle ? "
+                       "Les modèles cochés à l'étape 1 sont suivis de quatre modèles de référence."):
+        with gr.Row():
+            b_ddr = gr.Number(budget.DEFAULT_DDR_BUDGET_MB, label="DDR disponible (Mo)", minimum=1,
+                              info="Part des 512 Mo de la carte réservée au modèle.")
+            b_bram = gr.Number(budget.DEFAULT_BRAM_KIB, label="BRAM du FPGA (Kio)", minimum=1,
+                               info="Mémoire rapide intégrée au FPGA.")
+        rows0, verdict0 = compute(list(o_sources.value or []), budget.DEFAULT_DDR_BUDGET_MB, budget.DEFAULT_BRAM_KIB)
+        b_verdict = gr.Markdown(verdict0)
+        b_table = gr.Dataframe(rows0, headers=budget.TABLE_HEADERS, show_label=False, interactive=False, wrap=True)
+        ui_style.hint("**Pic** : mémoire des valeurs intermédiaires à la couche la plus lourde. **FP32** : nombres à "
+                      "virgule, **INT8** : petits entiers. Une tuile est un carré de l'image traité d'un seul coup.")
+    for trigger in (o_sources.change, b_ddr.change, b_bram.change):
+        trigger(compute, [o_sources, b_ddr, b_bram], [b_table, b_verdict], show_progress="hidden")
+
+
 def build_tab(store=None):
     """! @brief Crée l'onglet, dans le @c with gr.Tabs() de app.build().
 
@@ -764,6 +795,8 @@ def build_tab(store=None):
                         with gr.Row():
                             o_confirm = gr.Checkbox(label="Je confirme l'annulation")
                             o_cancel = gr.Button("Annuler", variant="stop")
+
+        build_budget_section(o_sources)
 
         # ------------------------------------------------ résultats de toutes les optimisations
         with ui_style.card("5. Comparer les variantes", "Toutes les optimisations terminées, y compris celles lancées en "

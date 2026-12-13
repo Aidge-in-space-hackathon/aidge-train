@@ -613,7 +613,7 @@ def test_l_onglet_5_suit_un_parcours_en_etapes(tmp_path, monkeypatch):
     blocks = list(_blocks(tab))
     titles = [b.value.split("\n")[0][4:] for b in blocks if isinstance(b, gr.Markdown) and (b.value or "").startswith("### ")]
     assert titles == ["1. Modèle à optimiser", "2. Recette", "3. Analyser ou lancer", "Analyse",
-                      "4. Suivre les optimisations", "5. Comparer les variantes", "Télécharger le code"]
+                      "4. Suivre les optimisations", "Budget mémoire", "5. Comparer les variantes", "Télécharger le code"]
     recipes = next(b for b in blocks if isinstance(b, gr.CheckboxGroup) and b.label == "Recettes")
     assert recipes.value == ["mixte"] and {v for _, v in recipes.choices} == set(config_recipes())
     assert all(not b.open for b in blocks if isinstance(b, gr.Accordion))       # options et aide repliées
