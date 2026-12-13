@@ -25,7 +25,26 @@ ui = pytest.importorskip("aidge_in_space.ui_training")
 from aidge_in_space import config   # noqa: E402
 from aidge_in_space.dataset_catalog import CATALOG, CatalogEntry   # noqa: E402
 from aidge_in_space.jobs import JobStore   # noqa: E402
-from aidge_in_space.training import TrainConfig   # noqa: E402
+from aidge_in_space.training import FinetuneConfig   # noqa: E402
+
+
+def job_config(**kw):
+    """Configuration d'un job de fine-tuning (FinetuneConfig.to_job())."""
+    return FinetuneConfig(**kw).to_job()
+
+
+def write_split(root, folder, mode="gris", rgb=False):
+    """Trois dossiers d'une image (s1 entraînement, s2 validation, s3 test) sous root/folder, et le split JSON."""
+    import json
+    for i, part in enumerate(("s1", "s2", "s3")):
+        arr = np.random.default_rng(i).integers(0, 256, (96, 96, 3) if rgb else (96, 96), dtype=np.uint8)
+        (root / folder / part).mkdir(parents=True, exist_ok=True)
+        Image.fromarray(arr).save(root / folder / part / f"{i}.png")
+    path = root.parent / "splits" / f"{folder}-{mode}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"name": folder, "mode": mode, "train": [f"{folder}/s1"], "val": [f"{folder}/s2"],
+                                "test": [f"{folder}/s3"]}), encoding="utf-8")
+    return path
 
 
 def png_bytes(size=32, seed=0):
@@ -238,39 +257,37 @@ def test_list_datasets_ignore_vides_et_fichiers(train_dir):
 # --- estimation BRAM ------------------------------------------------------------------------
 
 def test_estimate_bram():
-    small = ui.estimate("gris", 32, True)
-    big = ui.estimate("gris", 128, True)
-    assert small["fits_bram"] is True and big["fits_bram"] is False
-    assert 50_000 < small["params"] < 65_000 and 800_000 < big["params"] < 950_000
+    small = ui.estimate("gris", "factorized", 1)
+    big = ui.estimate("gris", "factorized", 6)
+    assert small["fits_bram"] is False and 1_400_000 < small["params"] < 1_600_000   # g_a N=128, M=192
+    assert big["params"] > small["params"]
     assert small["int8_bytes"] == small["params"] and small["bram_bytes"] == ui.BRAM_BYTES
     assert small["fits_bram"] == (small["int8_bytes"] <= small["bram_bytes"])
-    assert small["mac_per_pixel"] > 0 and isinstance(small["markdown"], str) and small["markdown"]
-    assert ui.estimate("rgb", 32, True)["params"] > small["params"]
-    with pytest.raises(ValueError):
-        ui.estimate("sepia", 32, True)
-    with pytest.raises(ValueError):
-        ui.estimate("gris", 4, True)
-    with pytest.raises(ValueError):
-        ui.estimate("gris", 600, True)
+    assert small["mac_per_pixel"] > 0 and isinstance(small["markdown"], str) and "M=192" in small["markdown"]
+    assert ui.estimate("rgb", "factorized", 1)["params"] > small["params"]
+    assert ui.estimate("gris", "hyperprior", 1)["params"] == small["params"]          # même g_a
+    for bad in (("sepia", "factorized", 1), ("gris", "autre", 1), ("gris", "factorized", 9)):
+        with pytest.raises(ValueError):
+            ui.estimate(*bad)
 
 
 # --- préréglages et lancement ---------------------------------------------------------------
 
 def test_preset_values():
     v = ui.preset_values("Test rapide (quelques minutes)")
-    assert {"N", "gdn_last", "lambdas", "steps", "batch_size", "lr", "crop", "n_patches", "seed"} <= set(v)
-    assert v["lambdas"] == [2048]
-    std = ui.preset_values("Standard (plusieurs heures, GPU conseillé)")
-    assert std["lambdas"] == [512, 1024, 2048, 4096] and std["steps"] > v["steps"]
+    assert {"quality", "lambdas", "steps", "batch_size", "lr", "crop", "n_patches", "seed"} <= set(v)
+    assert v["lambdas"] == [] and v["steps"] == 200 and v["crop"] == 128 and v["quality"] == 1
+    scale = ui.preset_values("Échelle de débit minimal (5 modèles)")
+    assert scale["steps"] > v["steps"]
     assert ui.preset_values("Personnalisé") == {}
     with pytest.raises(ValueError):
         ui.preset_values("inconnu")
 
 
-def launch(store, train_dir, **over):
-    write_png(train_dir / "lune" / "1.png", 64)
-    args = dict(name="lune-lro", author="Alice", dataset="lune", mode="gris", N=32, gdn_last=True,
-                lambdas=[4096, 512, 512], steps=100, batch_size=4, lr=1e-4, crop=64, n_patches=16, seed=1,
+def launch(store, train_dir, mode="gris", **over):
+    split = write_split(train_dir, "lune", mode, rgb=mode == "rgb")
+    args = dict(name="lune-lro", author="Alice", split=str(split), mode=mode, base="factorized", quality=1,
+                lambdas=[0.0067, 0.0009, 0.0009], steps=100, batch_size=4, lr=1e-4, crop=64, n_patches=16, seed=1,
                 train_dir=train_dir)
     args.update(over)
     return ui.launch_jobs(store, **args)
@@ -281,41 +298,65 @@ def test_lancement_un_job_par_lambda(store, train_dir, monkeypatch):
     ids = launch(store, train_dir)
     assert len(ids) == 2
     jobs_ = [store.get(i) for i in ids]
-    assert [j.lmbda for j in jobs_] == [512, 4096]                 # dédupliqués, ordre croissant
+    assert [j.lmbda for j in jobs_] == [0.0009, 0.0067]            # dédupliqués, ordre croissant
     assert all(j.status == "queued" and j.name == "lune-lro" and j.author == "Alice" for j in jobs_)
     c = jobs_[0].config
-    assert c["N"] == 32 and c["crop"] == 64 and c["steps"] == 100 and c["in_ch"] == 1
-    assert c["train_dir"] == "train/lune"                          # relatif à ROOT, notation POSIX
-    assert c["log_every"] == min(200, max(10, 100 // 30))          # schedule_for(100)
-    TrainConfig.from_dict(c)                                       # config relisible telle quelle
+    assert c["N"] == 128 and c["M"] == 192 and c["crop"] == 64 and c["steps"] == 100 and c["in_ch"] == 1
+    assert c["base"] == "factorized" and c["split"] == "splits/lune-gris.json"    # relatif à ROOT, POSIX
+    assert c["log_every"] == min(100, max(10, 100 // 30))          # schedule_for(100)
+    assert FinetuneConfig.from_job(c).effective_lmbda == 0.0009     # config relisible telle quelle
+
+
+def test_lancement_sans_lambda_et_echelle(store, train_dir):
+    (jid,) = launch(store, train_dir, lambdas=[], quality=3)
+    assert store.get(jid).lmbda == 0.0067                           # λ de la qualité
+    ids = launch(store, train_dir, preset="Échelle de débit minimal (5 modèles)", lambdas=[])
+    assert [store.get(i).lmbda for i in ids] == [0.0018, 0.0009, 0.00045, 0.0035, 0.0067]
 
 
 def test_lancement_mode_rgb(store, train_dir):
-    (jid,) = launch(store, train_dir, mode="rgb", lambdas=[1024])
+    (jid,) = launch(store, train_dir, mode="rgb", lambdas=[0.013])
     assert store.get(jid).config["in_ch"] == 3
 
 
 @pytest.mark.parametrize("over", [
-    {"name": ""}, {"name": "   "}, {"lambdas": []}, {"dataset": "absent"}, {"crop": 50}, {"N": 4},
-    {"steps": 0},
+    {"name": ""}, {"name": "   "}, {"split": ""}, {"split": "absent.json"}, {"crop": 50}, {"quality": 9},
+    {"steps": 0}, {"mode": "rgb"},
 ])
 def test_lancement_refuse_et_tout_ou_rien(store, train_dir, over):
     with pytest.raises(ValueError):
-        launch(store, train_dir, **over)
+        if over.get("mode") == "rgb":                               # split gris, fine-tuning RGB
+            split = write_split(train_dir, "lune", "gris")
+            ui.launch_jobs(store, "n", "", str(split), "rgb", "factorized", 1, [], 10, 2, 1e-4, 64, 4, 1,
+                           train_dir=train_dir)
+        else:
+            launch(store, train_dir, **over)
     assert store.list_jobs() == []                                 # aucune soumission partielle
 
 
-def test_lancement_jeu_vide(store, train_dir):
-    (train_dir / "vide").mkdir(parents=True)
-    with pytest.raises(ValueError):
-        launch(store, train_dir, dataset="vide")
+def test_lancement_split_invalide(store, train_dir):
+    import json
+    split = write_split(train_dir, "lune")
+    d = json.loads(split.read_text(encoding="utf-8"))
+    d["test"] = ["lune/s1"]                                        # recouvre l'entraînement
+    split.write_text(json.dumps(d), encoding="utf-8")
+    with pytest.raises(ValueError, match="recouvrent"):
+        ui.launch_jobs(store, "n", "", str(split), "gris", "factorized", 1, [], 10, 2, 1e-4, 64, 4, 1,
+                       train_dir=train_dir)
     assert store.list_jobs() == []
 
 
 def test_lancement_lambda_invalide_ne_soumet_rien(store, train_dir):
     with pytest.raises(ValueError):
-        launch(store, train_dir, lambdas=[512, 0])
+        launch(store, train_dir, lambdas=[0.0009, 0])
     assert store.list_jobs() == []
+
+
+def test_split_choices(tmp_path):
+    split = write_split(tmp_path / "train", "lune")
+    (split.parent / "casse.json").write_text("{", encoding="utf-8")
+    assert [lbl for lbl, _ in ui.split_choices(split.parent)] == ["casse (illisible)", "lune (gris)"]
+    assert ui.split_choices(tmp_path / "absent") == []
 
 
 # --- suivi ----------------------------------------------------------------------------------
@@ -328,7 +369,7 @@ def test_format_duration():
 
 
 def running_job(store, steps=100, **kw):
-    jid = store.submit(TrainConfig(name="essai", author="A", steps=steps, **kw).to_dict())
+    jid = store.submit(job_config(name="essai", author="A", steps=steps, **kw))
     store.claim_next("w")
     return jid
 
@@ -347,14 +388,14 @@ def test_job_progress(store):
     store.finish(jid, "done")
     pct, remaining = ui.job_progress(store.get(jid), m, time.time())
     assert pct == 100 and remaining is None
-    queued = store.submit(TrainConfig(name="q").to_dict())
+    queued = store.submit(job_config(name="q"))
     assert ui.job_progress(store.get(queued), [], time.time()) == (0.0, None)
 
 
 def test_jobs_table(store):
     a = running_job(store, steps=100)
     store.log_metrics(a, 30, "train", {"eta_s": 600.0})
-    b = store.submit(TrainConfig(name="second", lmbda=512).to_dict())
+    b = store.submit(job_config(name="second", lmbda=0.0067))
     df = ui.jobs_table(store)
     assert list(df.columns) == ["n°", "nom", "auteur", "statut", "λ", "N", "mode", "progression (%)",
                                 "temps restant", "créé le"]
@@ -370,7 +411,7 @@ def test_jobs_table(store):
 def test_job_choices(store):
     a = running_job(store)
     (label, value), = ui.job_choices(store)
-    assert value == a and label == f"n°{a} · essai · λ=2048 · En cours"
+    assert value == a and label == f"n°{a} · essai · λ=0.0018 · En cours"
 
 
 def test_job_details(store, tmp_path):
@@ -392,7 +433,7 @@ def test_job_details(store, tmp_path):
 
 
 def test_annuler_et_relancer(store):
-    jid = store.submit(TrainConfig(name="x").to_dict())
+    jid = store.submit(job_config(name="x"))
     with pytest.raises(ValueError, match="confirmation"):
         ui.cancel_job(store, jid, False)
     assert store.get(jid).status == "queued"
@@ -416,7 +457,7 @@ def test_annuler_un_entrainement_en_cours_et_relancer_reprend(store):
 
 
 def test_suivre_ignore_les_optimisations(store):
-    jid = store.submit(TrainConfig(name="x").to_dict())
+    jid = store.submit(job_config(name="x"))
     optim = store.submit({"name": "o", "author": "", "in_ch": 3, "N": 8, "lmbda": 1, "steps": 3}, kind="optim")
     assert list(ui.jobs_table(store)["n°"]) == [jid]
     assert [v for _, v in ui.job_choices(store)] == [jid]
@@ -430,7 +471,7 @@ def test_suivre_ignore_les_optimisations(store):
 
 def test_job_action_messages_simples(store):
     import gradio as gr
-    jid = store.submit(TrainConfig(name="x").to_dict())
+    jid = store.submit(job_config(name="x"))
     with pytest.raises(gr.Error, match="Sélectionnez"):
         ui.job_action(ui.requeue_job, store, None)
     with pytest.raises(gr.Error, match="une optimisation"):
@@ -443,18 +484,22 @@ def test_job_action_messages_simples(store):
 
 
 def test_duplicate_config(store, train_dir):
-    (jid,) = launch(store, train_dir, lambdas=[1024], name="lune", author="Bob")
+    (jid,) = launch(store, train_dir, lambdas=[0.0035], name="lune", author="Bob", quality=2, base="hyperprior")
     d = ui.duplicate_config(store, jid)
-    assert d["name"] == "lune (copie)" and d["author"] == "Bob" and d["dataset"] == "lune"
-    assert d["mode"] == "gris" and d["preset"] == "Personnalisé" and d["lambdas"] == [1024]
-    assert d["N"] == 32 and d["steps"] == 100 and d["crop"] == 64
+    assert d["name"] == "lune (copie)" and d["author"] == "Bob" and d["split"].endswith("lune-gris.json")
+    assert d["mode"] == "gris" and d["preset"] == "Personnalisé" and d["lambdas"] == [0.0035]
+    assert d["base"] == "hyperprior" and d["quality"] == 2 and d["steps"] == 100 and d["crop"] == 64
+    assert set(ui.FORM_KEYS) == set(d)
     with pytest.raises(KeyError):
         ui.duplicate_config(store, 999)
+    old = store.submit({"name": "v1", "author": "", "in_ch": 1, "N": 128, "lmbda": 2048, "steps": 10})
+    with pytest.raises(ValueError, match="Ballé 2017"):
+        ui.duplicate_config(store, old)
 
 
 def test_job_model_file(store, tmp_path):
     ckpt = tmp_path / "modele_run1.pt"
-    jid = store.submit(TrainConfig(name="t", train_dir=str(tmp_path), N=16, crop=64, steps=2).to_dict())
+    jid = store.submit(job_config(name="t", steps=2))
     assert ui.job_model_file(store, None) is None and ui.job_model_file(store, 9999) is None
     assert ui.job_model_file(store, jid) is None                     # pas encore de checkpoint
     store.set_ckpt_path(jid, str(ckpt))
@@ -467,7 +512,7 @@ def test_job_onnx_file(store, tmp_path):
     torch = pytest.importorskip("torch")
     ort = pytest.importorskip("onnxruntime")
     from aidge_in_space.nn import Balle2017, freeze
-    jid = store.submit(TrainConfig(name="t", train_dir=str(tmp_path), N=16, crop=64, steps=2).to_dict())
+    jid = store.submit(job_config(name="t", steps=2))
     with pytest.raises(ValueError, match="Sélectionnez"):
         ui.job_onnx_file(store, None)
     with pytest.raises(ValueError, match="n'existe plus"):
@@ -483,7 +528,7 @@ def test_job_onnx_file(store, tmp_path):
     model = Balle2017(1, 16, True).eval()
     torch.save({"state_dict": model.state_dict(), "cfg": {"in_ch": 1, "N": 16, "gdn_last": True}}, ckpt)
     path = ui.job_onnx_file(store, jid)
-    assert path.endswith("modele_run1_encodeur.onnx") and str(store.job_dir(jid)) in path
+    assert Path(path) == tmp_path / "onnx" / "modele_run1_encodeur.onnx"     # sous le dossier servi par Gradio
     # Taille libre : une autre taille que celle de l'export, même résultat que PyTorch.
     x = np.random.default_rng(0).random((1, 1, 48, 80), dtype=np.float32)
     sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
@@ -498,7 +543,7 @@ def test_job_onnx_file(store, tmp_path):
     os.utime(ckpt, (later, later))
     ui.job_onnx_file(store, jid)
     assert Path(path).stat().st_mtime_ns != mtime
-    assert not [p for p in store.job_dir(jid).iterdir() if p.name.endswith(".tmp")]
+    assert not [p for p in (tmp_path / "onnx").iterdir() if p.name.endswith(".tmp")]
 
 
 def test_worker_banner(store):
@@ -528,7 +573,7 @@ def test_app_build_contient_les_onglets(store, tmp_path, monkeypatch):
     demo = app.build()
     assert isinstance(demo, gr.Blocks)
     labels = {getattr(b, "label", None) for b in demo.blocks.values() if isinstance(b, gr.Tab)}
-    assert labels == {"1. Entraîner", "2. Suivre", "3. Tester", "4. Valider", "5. Optimisation Aidge"}
+    assert labels == {"1. Fine-tuner", "2. Suivre", "3. Tester", "4. Valider", "5. Optimisation Aidge"}
     ids = {getattr(b, "id", None) for b in demo.blocks.values() if isinstance(b, gr.Tab)}
     assert ids == {"entrainement", "suivi", "tester", "valider", "optimisation"}
 
@@ -669,7 +714,7 @@ def test_create_dataset_envois_concurrents_valide_et_invalide(tmp_path, train_di
 
 def beaucoup_de_jobs(store, n=250):
     import sqlite3
-    ids = [store.submit(TrainConfig(name=f"j{i}").to_dict()) for i in range(n)]
+    ids = [store.submit(job_config(name=f"j{i}")) for i in range(n)]
     con = sqlite3.connect(str(store.path))
     con.execute("UPDATE jobs SET status = 'done'")
     con.execute("UPDATE jobs SET status = 'failed' WHERE id = ?", (ids[0],))
@@ -806,21 +851,26 @@ def test_session_neuve_voit_jeu_et_checkpoint_crees_apres_build(store, tmp_path,
         out = on_load("gris", None, None)
         assert out[0]["choices"] == [] and out[0]["value"] is None
         assert not any("Plage" in str(c) for c in out[6]["choices"])
-        # après build : un jeu et un job terminé avec son checkpoint
-        for i in range(3):
-            write_png(train / "lune" / f"i{i}.png", size=96, seed=i)
-        cfg = TrainConfig(name="Plage", author="Z", train_dir=str(train / "lune"), eval_dir=str(train / "lune"),
-                          N=16, crop=64, batch_size=2, n_patches=8, steps=2, log_every=1, eval_every=2,
-                          save_every=2, n_eval_images=1, lmbda=2048)
-        jid = store.submit(cfg.to_dict())
-        job = store.claim_next("wt")
+        # après build : un jeu et un job terminé avec son checkpoint (init_from minuscule, aucun réseau)
         import torch
+        from aidge_in_space.training import adapt
+        split = write_split(train, "lune")
+        init = tmp_path / "init.pt"
+        small = adapt.build_model("factorized", 16, 24)
+        cfg_init = FinetuneConfig(mode="rgb").to_cfg_dict()
+        cfg_init.update(N=16, M=24)
+        torch.save({"state_dict": small.state_dict(), "cfg": cfg_init,
+                    "pruned": {"N": 16, "M": 24, "kept": {}, "from": "test"}}, init)
+        cfg = FinetuneConfig(name="Plage", author="Z", split=str(split), init_from=str(init), crop=64,
+                             batch_size=2, n_patches=8, steps=2, log_every=1, eval_every=2, save_every=2)
+        jid = store.submit(cfg.to_job())
+        job = store.claim_next("wt")
         loop.train(cfg, loop.checkpoint_path(cfg, job.id, ck), device=torch.device("cpu"),
                    run_info={"job_id": job.id, "name": "Plage", "author": "Z", "commit": ""})
         store.finish(jid, "done")
         out = on_load("gris", None, None)
         assert [v for _, v in out[0]["choices"]] == ["lune"] and out[0]["value"] == "lune"
-        assert len(out[1]) == 3                                              # aperçu du jeu choisi
+        assert len(out[1]) == 3                                              # aperçu du jeu choisi (3 dossiers)
         assert any(v == jid for _, v in out[2]["choices"])                   # job visible dans Suivre
         assert out[2]["value"] == jid                                        # et sélectionné d'office
         assert out[5] == {jid}
@@ -893,8 +943,9 @@ def test_catalogue_coherent():
     assert len(CATALOG) >= 4
     for key, e in CATALOG.items():
         assert key == e.key == ui.safe_name(key)
-        assert e.url.startswith("https://")
-        assert re.fullmatch(r"[0-9a-f]{64}", e.sha256)
+        for item in e.files or (e,):    # archive unique, ou liste de fichiers (PCAM)
+            assert item.url.startswith("https://")
+            assert re.fullmatch(r"[0-9a-f]{64}", item.sha256)
         assert e.size_bytes > 0 and e.unpacked_mb > 0 and e.n_images > 0
         assert e.license and e.source
     assert ui.catalog_choices()[0][1] == next(iter(CATALOG))
@@ -1002,3 +1053,68 @@ def test_extract_tar_limites_et_archive_illisible(tmp_path):
     bad.write_bytes(b"pas une archive")
     with pytest.raises(ValueError, match="illisible"):
         ui.extract_tar(bad, dest, 1000)
+
+
+# --- onglet Fine-tuner : récupération, ligne de base, historique ---------------------------------
+
+def test_recuperation_demande_un_checkpoint(store, train_dir, tmp_path):
+    label = ui.RECOVERY_PRESET
+    assert ui.needs_init_from(label) and not ui.needs_init_from("Personnalisé") and not ui.needs_init_from(None)
+    v = ui.preset_values(label)
+    assert v["steps"] == 5000 and v["lr"] == 5e-5
+    with pytest.raises(ValueError, match="fine-tuné de départ"):
+        launch(store, train_dir, preset=label, lambdas=[])
+    (jid,) = launch(store, train_dir, preset=label, lambdas=[], init_from="outputs/checkpoints/bmshj2018-x_ft1.pt")
+    assert store.get(jid).config["init_from"].endswith("bmshj2018-x_ft1.pt")
+    (other,) = launch(store, train_dir, init_from="ignoré", lambdas=[])          # hors récupération : ignoré
+    assert not store.get(other).config.get("init_from")
+
+
+def test_finetuned_choices(tmp_path):
+    for n in ("bmshj2018-factorized-q1_ft3.pt", "bls2017_c1_N128.pt", "bmshj2018-hyperprior-q2_ft1.pt"):
+        (tmp_path / n).write_bytes(b"x")
+    names = [n for n, _ in ui.finetuned_choices(tmp_path)]
+    assert names == ["bmshj2018-factorized-q1_ft3.pt", "bmshj2018-hyperprior-q2_ft1.pt"]
+    assert ui.finetuned_choices(tmp_path / "absent") == []
+
+
+def test_echelle_de_debit_cree_une_serie(store, train_dir):
+    ids = launch(store, train_dir, preset="Échelle de débit minimal (5 modèles)", lambdas=[0.5])
+    assert len(ids) == 5 and {store.get(i).name for i in ids} == {"lune-lro"}
+
+
+def test_ligne_du_modele_de_base():
+    metrics = [{"kind": "train", "step": 1, "loss": 1.0, "bpp": 0.5, "psnr": 20.0},
+               {"kind": "eval", "step": 0, "bpp": 0.4, "psnr": 25.0, "ms_ssim": 0.9, "reference": "base", "source": "val"},
+               {"kind": "eval", "step": 10, "bpp": 0.3, "psnr": 27.0, "ms_ssim": 0.95, "source": "val"}]
+    ev, base = ui.split_eval(metrics)
+    assert [m["step"] for m in ev] == [10] and base["psnr"] == 25.0
+    fig = ui._curves(metrics)
+    assert len(fig.axes) == 4                                        # perte, débit, PSNR, MS-SSIM
+    for ax in fig.axes[1:]:
+        assert any(line.get_label() == ui.BASE_LINE_LABEL for line in ax.lines)
+    assert not any(line.get_label() == ui.BASE_LINE_LABEL for line in fig.axes[0].lines)
+    sans = ui._curves([m for m in metrics if m["kind"] == "train"])
+    assert len(sans.axes) == 3
+    no_ssim = [{**m, "ms_ssim": None} if m["kind"] == "eval" else m for m in metrics]
+    assert len(ui._curves(no_ssim).axes) == 3
+
+
+def legacy_job(store):
+    """Job sans clé base : un ancien entraînement Ballé 2017."""
+    jid = store.submit({"name": "ancien", "author": "", "in_ch": 1, "N": 8, "lmbda": 2048, "steps": 10})
+    store.cancel(jid)
+    return jid
+
+
+def test_historique_lisible_et_non_relancable(store):
+    jid = legacy_job(store)
+    assert ui.LEGACY_LABEL in ui.jobs_table(store)["nom"].iloc[0]
+    assert ui.LEGACY_LABEL in ui.job_choices(store)[0][0]
+    fig, _, summary = ui.job_details(store, jid)
+    assert fig is not None and ui.LEGACY_LABEL in summary
+    with pytest.raises(ValueError, match="historique"):
+        ui.requeue_job(store, jid)
+    assert store.get(jid).status == "cancelled"
+    new = store.submit(job_config(name="neuf"))
+    assert ui.LEGACY_LABEL not in ui.job_title(store.get(new))

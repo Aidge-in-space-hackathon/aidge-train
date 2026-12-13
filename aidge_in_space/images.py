@@ -59,6 +59,26 @@ def datasets():
             imgs = list_images(d)
             if imgs:
                 out[d.name] = imgs
+    out.update(split_test_sets())
+    return out
+
+
+def split_test_sets():
+    """! @brief Ensembles de test des splits (dossier splits/), comme jeux du banc : « <nom du split> (test) ».
+
+    Un split illisible ou dont les images ne sont pas encore téléchargées est ignoré sans erreur.
+    @return Dictionnaire nom -> liste de chemins (seuls les ensembles non vides sont listés).
+    """
+    from . import splits                       # import tardif : splits n'est utile qu'ici
+    out = {}
+    for path in splits.list_splits():
+        try:
+            s = splits.load_split(path)
+            imgs = splits.split_images(s, "test", warn=lambda msg: None)
+        except (OSError, ValueError):
+            continue
+        if imgs:
+            out[f"{s.name} (test)"] = imgs
     return out
 
 

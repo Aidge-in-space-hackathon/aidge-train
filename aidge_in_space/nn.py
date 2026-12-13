@@ -319,6 +319,29 @@ def _deconv(cin, cout, k=5, s=2):
     return nn.ConvTranspose2d(cin, cout, k, stride=s, padding=k // 2, output_padding=s - 1)
 
 
+def _analysis(in_ch, N, M):
+    """! @brief g_a des modèles 2018 (noms de clés de CompressAI) : 4 conv 5x5 de pas 2 séparées par 3 GDN.
+
+    @param in_ch  Canaux de l'image.
+    @param N      Canaux des couches cachées.
+    @param M      Canaux du latent.
+    @return nn.Sequential d'indices 0 à 6.
+    """
+    return nn.Sequential(_conv(in_ch, N), GDN(N), _conv(N, N), GDN(N), _conv(N, N), GDN(N), _conv(N, M))
+
+
+def _synthesis(in_ch, N, M):
+    """! @brief g_s des modèles 2018 (noms de clés de CompressAI) : 4 conv transposées séparées par 3 IGDN.
+
+    @param in_ch  Canaux de l'image reconstruite.
+    @param N      Canaux des couches cachées.
+    @param M      Canaux du latent.
+    @return nn.Sequential d'indices 0 à 6.
+    """
+    return nn.Sequential(_deconv(M, N), GDN(N, inverse=True), _deconv(N, N), GDN(N, inverse=True),
+                         _deconv(N, N), GDN(N, inverse=True), _deconv(N, in_ch))
+
+
 class Analysis2017(nn.Module):
     """! @brief Transformée d'analyse de Ballé 2017 : conv 9x9/4, 5x5/2, 5x5/2, chacune suivie d'une GDN."""
 
@@ -409,19 +432,19 @@ class FactorizedPrior2018(nn.Module):
     ## Facteur de réduction spatiale de g_a.
     downsampling = 16
 
-    def __init__(self, N=128, M=192):
+    def __init__(self, N=128, M=192, in_ch=3):
         """! @brief Crée les couches (poids non entraînés).
-        @param N  Canaux des couches cachées.
-        @param M  Canaux du latent.
+        @param N      Canaux des couches cachées (quelconque : un modèle élagué garde la même architecture).
+        @param M      Canaux du latent (quelconque).
+        @param in_ch  Canaux de l'image : 3 (RGB, poids CompressAI) ou 1 (gris, voir training.adapt.to_gray).
         """
         super().__init__()
         ## Canaux de l'image, des couches cachées et du latent.
-        self.in_ch, self.N, self.M = 3, N, M
+        self.in_ch, self.N, self.M = in_ch, N, M
         ## Transformée d'analyse (encodeur, à bord) : 4 conv 5x5 de pas 2 et 3 GDN.
-        self.g_a = nn.Sequential(_conv(3, N), GDN(N), _conv(N, N), GDN(N), _conv(N, N), GDN(N), _conv(N, M))
+        self.g_a = _analysis(in_ch, N, M)
         ## Transformée de synthèse (décodeur, au sol).
-        self.g_s = nn.Sequential(_deconv(M, N), GDN(N, inverse=True), _deconv(N, N), GDN(N, inverse=True),
-                                 _deconv(N, N), GDN(N, inverse=True), _deconv(N, 3))
+        self.g_s = _synthesis(in_ch, N, M)
         ## Prior factorisé des latents (nom de CompressAI).
         self.entropy_bottleneck = EntropyBottleneck(M)
 
@@ -442,19 +465,19 @@ class ScaleHyperprior2018(nn.Module):
     ## Facteur de réduction spatiale de g_a.
     downsampling = 16
 
-    def __init__(self, N=128, M=192):
+    def __init__(self, N=128, M=192, in_ch=3):
         """! @brief Crée les couches (poids non entraînés).
-        @param N  Canaux des couches cachées et de z.
-        @param M  Canaux du latent y.
+        @param N      Canaux des couches cachées et de z.
+        @param M      Canaux du latent y.
+        @param in_ch  Canaux de l'image : 3 (RGB, poids CompressAI) ou 1 (gris, voir training.adapt.to_gray).
         """
         super().__init__()
         ## Canaux de l'image, des couches cachées et du latent.
-        self.in_ch, self.N, self.M = 3, N, M
+        self.in_ch, self.N, self.M = in_ch, N, M
         ## Transformée d'analyse (encodeur, à bord) : 4 conv 5x5 de pas 2 et 3 GDN.
-        self.g_a = nn.Sequential(_conv(3, N), GDN(N), _conv(N, N), GDN(N), _conv(N, N), GDN(N), _conv(N, M))
+        self.g_a = _analysis(in_ch, N, M)
         ## Transformée de synthèse (décodeur, au sol).
-        self.g_s = nn.Sequential(_deconv(M, N), GDN(N, inverse=True), _deconv(N, N), GDN(N, inverse=True),
-                                 _deconv(N, N), GDN(N, inverse=True), _deconv(N, 3))
+        self.g_s = _synthesis(in_ch, N, M)
         ## Hyper-analyse : latent |y| -> hyper-latent z (taille divisée par 4).
         self.h_a = nn.Sequential(_conv(M, N, 3, 1), nn.ReLU(), _conv(N, N), nn.ReLU(), _conv(N, N))
         ## Hyper-synthèse : z -> écart-type prédit de chaque latent.

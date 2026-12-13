@@ -127,18 +127,18 @@ def export_onnx(module, shape):
 
 
 def export_checkpoint_encoder(checkpoint, dest):
-    """! @brief Convertit l'encodeur d'un checkpoint Ballé 2017 en un fichier ONNX à télécharger.
+    """! @brief Convertit l'encodeur d'un checkpoint (Ballé 2017 ou fine-tuning bmshj2018) en un fichier ONNX à télécharger.
 
     Exporte la transformée d'analyse g_a, la partie embarquée, aux GDN gelées (Conv, Mul, Sqrt, Div),
     comme le banc d'essai : entrée @c "image" (1 x C x H x W, valeurs dans [0, 1]), sortie @c "latent"
-    (1 x N x H/16 x W/16, avant arrondi). Hauteur et largeur sont libres (axes dynamiques), multiples de 16.
+    (1 x M x H/16 x W/16, avant arrondi ; M = N pour Ballé 2017). Hauteur et largeur sont libres (axes dynamiques), multiples de 16.
     Le fichier est réutilisé tant qu'il est plus récent que le checkpoint ; sinon il est réécrit
     de façon atomique (fichier temporaire propre à l'appel, puis renommage).
     @param checkpoint  Chemin du checkpoint (clés @c state_dict et @c cfg).
     @param dest        Fichier ONNX à écrire.
     @return @p dest, sous forme de Path.
     @throws FileNotFoundError si le checkpoint n'existe pas.
-    @throws KeyError, RuntimeError si le checkpoint n'est pas un modèle Ballé 2017 lisible.
+    @throws KeyError, RuntimeError si le checkpoint n'est pas un modèle lisible.
     """
     from .nn import Balle2017, freeze
 
@@ -149,8 +149,12 @@ def export_checkpoint_encoder(checkpoint, dest):
         return dest
     ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = ck["cfg"]
-    model = Balle2017(cfg["in_ch"], cfg["N"], cfg.get("gdn_last", True))
-    model.load_state_dict(ck["state_dict"])
+    if "base" in cfg:                                  # fine-tuning bmshj2018 : architecture lue dans cfg et pruned
+        from .training.adapt import model_from_checkpoint
+        model = model_from_checkpoint(ck)
+    else:
+        model = Balle2017(cfg["in_ch"], cfg["N"], cfg.get("gdn_last", True))
+        model.load_state_dict(ck["state_dict"])
     encoder = freeze(model.g_a)
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=dest.name + ".", suffix=".tmp")
@@ -159,7 +163,7 @@ def export_checkpoint_encoder(checkpoint, dest):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            torch.onnx.export(encoder, (torch.zeros(1, cfg["in_ch"], 64, 64),), tmp, dynamo=False,
+            torch.onnx.export(encoder, (torch.zeros(1, model.in_ch, 64, 64),), tmp, dynamo=False,
                               input_names=["image"], output_names=["latent"], dynamic_axes=dyn,
                               opset_version=ONNX_OPSET, do_constant_folding=True)
         os.replace(tmp, dest)

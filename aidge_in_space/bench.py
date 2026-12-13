@@ -158,6 +158,7 @@ def aggregate(df):
                   t_analyse_ms=("t_analyse_ms", "mean"), t_decodage_ms=("t_decodage_ms", "mean"))
              .reset_index())
     agg["ms_ssim_db"] = agg["ms_ssim"].map(ms_ssim_db)
+    agg["taux"] = np.where(agg["mode"] == "gris", 8, 24) / agg["bpp"]
     several_runs = agg["campagne"].nunique() > 1
     several_engines = agg[agg["moteur"] != "-"].groupby("codec")["moteur"].nunique().max() > 1 \
         if (agg["moteur"] != "-").any() else False

@@ -1,0 +1,7 @@
+{
+  "name": "lunaire-rgb-v1",
+  "mode": "rgb",
+  "train": ["change3-pcam/station-0006"],
+  "val": ["change3-pcam/station-0007"],
+  "test": ["change3-pcam/station-0008"]
+}
