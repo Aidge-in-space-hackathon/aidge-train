@@ -43,13 +43,22 @@ BASE_CHOICES = [("Factorisé (voie carte)", "factorized"), ("Hyperprior (référ
 LAMBDA_CHOICES = sorted(set(LAMBDAS.values()) | {0.0009, 0.00045})
 ## Libellé du préréglage libre.
 CUSTOM_PRESET = "Personnalisé"
+## Libellé du préréglage qui repart d'un modèle déjà fine-tuné (il demande un checkpoint de départ).
+RECOVERY_PRESET = "Récupération (repartir d'un modèle fine-tuné)"
+## Libellé ajouté aux anciens entraînements Ballé 2017 (depuis zéro), lisibles mais non relançables.
+LEGACY_LABEL = "historique (Ballé 2017)"
+## Motif des checkpoints de fine-tuning bmshj2018 dans config.CKPT_DIR (départ possible d'une récupération).
+FINETUNED_PATTERN = "bmshj2018-*_ft*.pt"
 ## Préréglages affichés -> clé de training.config.PRESETS, ou None (réglages libres).
 PRESET_CHOICES = {"Test rapide (quelques minutes)": "test_rapide",
                   "Échelle de débit minimal (5 modèles)": "echelle_debit_minimal",
+                  RECOVERY_PRESET: "recuperation",
                   CUSTOM_PRESET: None}
 ## Réglages du formulaire hors préréglage (ceux de FinetuneConfig par défaut).
 FORM_DEFAULTS = {k: v for k, v in FinetuneConfig().to_dict().items()
                  if k in ("base", "quality", "steps", "batch_size", "lr", "crop", "n_patches", "seed")}
+## Libellé de la ligne horizontale du modèle de base sur les courbes.
+BASE_LINE_LABEL = "modèle de base"
 ## Capacité BRAM du Zynq-7020 retenue (voir config.BRAM_BYTES).
 BRAM_BYTES = config.BRAM_BYTES
 ## Taille d'image pour l'estimation des MAC par pixel.
@@ -593,6 +602,29 @@ def preset_values(preset):
     return out
 
 
+def needs_init_from(preset):
+    """! @brief Vrai si le préréglage demande un checkpoint de départ (« Récupération »).
+
+    @param preset  Libellé de PRESET_CHOICES, ou None.
+    @return True pour le préréglage @c recuperation.
+    """
+    return PRESET_CHOICES.get(preset) == "recuperation"
+
+
+def finetuned_choices(ckpt_dir=None):
+    """! @brief Checkpoints fine-tunés présents : couples (nom du fichier, chemin) pour le départ d'une récupération.
+
+    @param ckpt_dir  Dossier des checkpoints ; None : config.CKPT_DIR (lu à l'appel).
+    @return Liste de couples, triée par nom ; chemins relatifs au dépôt (notation POSIX) si possible.
+    """
+    folder = Path(config.CKPT_DIR if ckpt_dir is None else ckpt_dir)
+    try:
+        paths = sorted(folder.glob(FINETUNED_PATTERN))
+    except OSError:
+        return []
+    return [(p.name, _portable_path(p)) for p in paths]
+
+
 def split_choices(folder=None):
     """! @brief Splits proposés : couples (« nom (mode) », chemin relatif au dépôt).
 
@@ -630,7 +662,7 @@ def _num(field, v):
 
 
 def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps, batch_size, lr, crop,
-                n_patches, seed, preset=None, train_dir=None):
+                n_patches, seed, preset=None, train_dir=None, init_from=None):
     """! @brief Crée les jobs de fine-tuning d'un formulaire (tout ou rien).
 
     Un job par λ coché (aucun λ coché : un job au λ de la qualité). Avec le préréglage à plusieurs jobs
@@ -652,6 +684,7 @@ def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps,
     @param seed        Graine.
     @param preset      Libellé de PRESET_CHOICES, ou None.
     @param train_dir   Dossier des données du split ; None : config.TRAIN_DIR.
+    @param init_from   Checkpoint fine-tuné de départ ; obligatoire avec le préréglage de récupération, ignoré sinon.
     @return Identifiants des jobs créés, dans l'ordre de création.
     @throws ValueError (dont ConfigError) si le nom est vide, si le split est absent, invalide ou d'un autre
             mode, ou si un réglage est invalide.
@@ -675,6 +708,10 @@ def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps,
               "crop": _num("crop", crop), "n_patches": _num("patchs", n_patches), "seed": _num("graine", seed),
               **schedule_for(steps)}
     key = PRESET_CHOICES.get(preset)
+    if key == "recuperation":
+        if not init_from:
+            raise ValueError("Choisissez le modèle fine-tuné de départ de la récupération.")
+        common["init_from"] = str(init_from)
     if key is not None and len(PRESETS[key]["jobs"]) > 1:
         configs = preset_configs(key, **common)
     else:
@@ -719,6 +756,11 @@ def status_label(job):
     return STATUS_LABELS[job.status]
 
 
+def job_title(job):
+    """! @brief Nom affiché d'un job : celui du run, suivi de LEGACY_LABEL pour un ancien entraînement Ballé 2017."""
+    return f"{job.name} [{LEGACY_LABEL}]" if is_legacy(job) else job.name
+
+
 def lmbda_text(v):
     """! @brief λ affiché sans zéros inutiles."""
     return f"{v:g}"
@@ -759,7 +801,7 @@ def jobs_table(store, now=None):
     for job in visible_jobs(store, "train"):
         train = store.metrics(job.id, "train") if job.status == "running" else []
         pct, eta = job_progress(job, train, now)
-        rows.append({"n°": job.id, "nom": job.name, "auteur": job.author, "statut": status_label(job),
+        rows.append({"n°": job.id, "nom": job_title(job), "auteur": job.author, "statut": status_label(job),
                      "λ": lmbda_text(job.lmbda), "N": job.N, "mode": "gris" if job.in_ch == 1 else "rgb",
                      "progression (%)": pct, "temps restant": format_duration(eta), "créé le": format_date(job.created_at)})
     return pd.DataFrame(rows, columns=TABLE_COLUMNS)
@@ -772,7 +814,7 @@ def job_choices(store, kind="train"):
     @param kind   Type de job : « train » pour l'onglet Suivre, « optim » pour l'onglet 5.
     @return Liste de couples, du plus récent au plus ancien.
     """
-    return [(f"n°{j.id} · {j.name} · λ={lmbda_text(j.lmbda)} · {status_label(j)}", j.id)
+    return [(f"n°{j.id} · {job_title(j)} · λ={lmbda_text(j.lmbda)} · {status_label(j)}", j.id)
             for j in visible_jobs(store, kind)]
 
 
@@ -795,15 +837,33 @@ def log_tail(path, n_lines):
     return "\n".join(lines[-n_lines:]) if lines else "(journal vide)"
 
 
+def split_eval(metrics):
+    """! @brief Sépare les évaluations de la ligne du modèle de base.
+
+    @param metrics  Métriques d'un job (JobStore.metrics).
+    @return Couple (évaluations du fine-tuning, évaluation du modèle de base ou None). Cette dernière est la
+            métrique @c eval portant @c "reference": @c "base" (pas 0) ; elle est tracée en ligne horizontale.
+    """
+    ev = [m for m in metrics if m["kind"] == "eval" and m.get("reference") != "base"]
+    base = next((m for m in metrics if m["kind"] == "eval" and m.get("reference") == "base"), None)
+    return ev, base
+
+
 def _curves(metrics):
-    """! @brief Figure à trois axes (perte, débit, PSNR) à partir des métriques d'un job."""
+    """! @brief Figure (perte, débit, PSNR, plus MS-SSIM si mesuré) à partir des métriques d'un job.
+
+    Le modèle de base (évaluation au pas 0) est une ligne horizontale pointillée sur les courbes de débit,
+    de PSNR et de MS-SSIM ; l'axe MS-SSIM n'existe que si une évaluation en porte la valeur.
+    """
     train = [m for m in metrics if m["kind"] == "train"]
-    ev = [m for m in metrics if m["kind"] == "eval"]
+    ev, base = split_eval(metrics)
     source = ev[-1].get("source") if ev else None
-    ev_label = {"kodak": "Kodak (arrondi)", "eval": "images d'évaluation (arrondi)"}.get(
-        source, "jeu d'entraînement (arrondi)")
-    fig = Figure(figsize=(12, 3.4))
-    ax_l, ax_b, ax_p = fig.subplots(1, 3)
+    ev_label = {"kodak": "Kodak (arrondi)", "val": "images de validation (arrondi)",
+                "eval": "images d'évaluation (arrondi)"}.get(source, "jeu d'entraînement (arrondi)")
+    has_ssim = any(m.get("ms_ssim") is not None for m in ev + ([base] if base else []))
+    fig = Figure(figsize=(16 if has_ssim else 12, 3.4))
+    axes = fig.subplots(1, 4 if has_ssim else 3)
+    ax_l, ax_b, ax_p = axes[:3]
     steps = [m["step"] for m in train]
     ax_l.plot(steps, [m["loss"] for m in train], color="tab:blue")
     ax_l.set_title("Perte")
@@ -814,12 +874,23 @@ def _curves(metrics):
         ax_p.plot([m["step"] for m in ev], [m["psnr"] for m in ev], "o-", color="tab:orange", label=ev_label)
     ax_b.set_title("Débit (bpp)")
     ax_p.set_title("PSNR (dB)")
-    for ax in (ax_l, ax_b, ax_p):
+    plots = [(ax_b, "bpp"), (ax_p, "psnr")]
+    if has_ssim:
+        ax_s = axes[3]
+        pts = [m for m in ev if m.get("ms_ssim") is not None]
+        ax_s.plot([m["step"] for m in pts], [m["ms_ssim"] for m in pts], "o-", color="tab:orange", label=ev_label)
+        ax_s.set_title("MS-SSIM")
+        plots.append((ax_s, "ms_ssim"))
+    if base:
+        for ax, key in plots:
+            if base.get(key) is not None:
+                ax.axhline(base[key], color="tab:gray", linestyle="--", label=BASE_LINE_LABEL)
+    for ax in axes:
         ax.set_xlabel("pas")
         ax.grid(alpha=0.3)
-    if train or ev:
-        ax_b.legend(fontsize=8)
-        ax_p.legend(fontsize=8)
+    if train or ev or base:
+        for ax, _ in plots:
+            ax.legend(fontsize=8)
     fig.tight_layout()
     return fig
 
@@ -827,7 +898,7 @@ def _curves(metrics):
 def _summary(job):
     """! @brief Synthèse Markdown d'un entraînement : statut, réglages, checkpoint, erreur."""
     c = job.config
-    lines = [f"**n°{job.id} · {job.name}** ({job.author or 'auteur inconnu'}) : **{status_label(job)}**, "
+    lines = [f"**n°{job.id} · {job_title(job)}** ({job.author or 'auteur inconnu'}) : **{status_label(job)}**, "
              f"pas {job.last_step} sur {job.steps}.",
              f"- Réglages : {'gris' if job.in_ch == 1 else 'RGB'}, N={job.N}, λ={lmbda_text(job.lmbda)}, "
              f"batch {c.get('batch_size', '?')}, lr {c.get('lr', '?')}, patchs {c.get('crop', '?')} px, "
@@ -876,8 +947,8 @@ def job_model_file(store, job_id):
 def job_onnx_file(store, job_id):
     """! @brief Convertit en ONNX l'encodeur du checkpoint d'un job, pour le téléchargement.
 
-    Le fichier, `<nom du checkpoint>_encodeur.onnx`, est écrit dans le dossier du job et réutilisé
-    tant que le checkpoint n'a pas changé (aidge_in_space.backends.export_checkpoint_encoder).
+    Le fichier, `<nom du checkpoint>_encodeur.onnx`, est écrit dans le sous-dossier `onnx` du dossier du
+    checkpoint (Gradio ne sert que config.CKPT_DIR) et réutilisé tant que le checkpoint n'a pas changé (aidge_in_space.backends.export_checkpoint_encoder).
     @param store   JobStore.
     @param job_id  Identifiant du job, ou None.
     @return Chemin du fichier ONNX.
@@ -894,7 +965,7 @@ def job_onnx_file(store, job_id):
     if ckpt is None:
         raise ValueError("Pas encore de modèle à convertir : attendez le premier point de sauvegarde.")
     from . import backends                             # importe torch : seulement au premier clic
-    dest = store.job_dir(job.id) / f"{Path(ckpt).stem}_encodeur.onnx"
+    dest = Path(ckpt).parent / "onnx" / f"{Path(ckpt).stem}_encodeur.onnx"
     try:
         return str(backends.export_checkpoint_encoder(ckpt, dest))
     except Exception as e:
@@ -929,10 +1000,14 @@ def requeue_job(store, job_id):
     @param store   JobStore.
     @param job_id  Identifiant du job.
     @return Message de confirmation.
-    @throws ValueError si le job n'est pas relançable.
+    @throws ValueError si le job n'est pas relançable, ou si c'est un ancien entraînement Ballé 2017 (historique).
     @throws KeyError si le job est inconnu.
     """
-    kind = store.get(int(job_id)).kind
+    job = store.get(int(job_id))
+    if is_legacy(job):
+        raise ValueError(f"Ce job est un ancien entraînement Ballé 2017 ({LEGACY_LABEL}) : il ne peut plus être "
+                         "relancé. Lancez un nouveau fine-tuning depuis l'onglet 1. Fine-tuner.")
+    kind = job.kind
     store.requeue(int(job_id))
     if kind == "optim":
         return f"Le job n°{job_id} est de nouveau en attente : l'optimisation recommencera depuis le début."
@@ -964,7 +1039,7 @@ def duplicate_config(store, job_id):
     @param store   JobStore.
     @param job_id  Identifiant du job.
     @return Dictionnaire @c name (« nom (copie) »), @c author, @c split, @c mode, @c preset, @c base, @c quality,
-            @c lambdas, @c steps, @c batch_size, @c lr, @c crop, @c n_patches, @c seed.
+            @c lambdas, @c steps, @c batch_size, @c lr, @c crop, @c n_patches, @c seed, @c init_from.
     @throws KeyError si le job est inconnu.
     @throws ValueError si le job est une optimisation Aidge, ou un ancien entraînement Ballé 2017 (historique).
     """
@@ -978,7 +1053,7 @@ def duplicate_config(store, job_id):
     return {"name": f"{job.name} (copie)", "author": job.author, "split": c.split, "mode": c.mode,
             "preset": CUSTOM_PRESET, "base": c.base, "quality": c.quality, "lambdas": [c.effective_lmbda],
             "steps": c.steps, "batch_size": c.batch_size, "lr": c.lr, "crop": c.crop, "n_patches": c.n_patches,
-            "seed": c.seed}
+            "seed": c.seed, "init_from": c.init_from or None}
 
 
 def worker_banner(store, kind="train"):
@@ -1096,7 +1171,7 @@ def _form_updates(vals, store_choices_ds):
 
 ## Champs du formulaire de fine-tuning, dans l'ordre des composants.
 FORM_KEYS = ["preset", "name", "author", "split", "mode", "base", "quality", "lambdas", "steps", "batch_size",
-             "lr", "crop", "n_patches", "seed"]
+             "lr", "crop", "n_patches", "seed", "init_from"]
 
 
 def _initial_estimate(vals):
@@ -1108,7 +1183,7 @@ def _initial_estimate(vals):
 
 
 def build_tabs(store=None, tabs=None):
-    """! @brief Crée les onglets « 1. Entraîner » et « 2. Suivre » (à appeler dans le gr.Tabs de l'app).
+    """! @brief Crée les onglets « 1. Fine-tuner » et « 2. Suivre » (à appeler dans le gr.Tabs de l'app).
 
     Les onglets suivants, créés après ceux-ci par l'app, sont reliés ensuite par la fonction renvoyée.
     @param store  JobStore ; None : JobStore() créé ici.
@@ -1121,7 +1196,7 @@ def build_tabs(store=None, tabs=None):
             chemin du checkpoint d'un job et renvoie les gr.update de @c open_model_outputs.
 
     Les choix calculés à la construction sont rafraîchis à chaque chargement de session (événement @c load du
-    gr.Blocks courant) et, pour les jeux, à l'ouverture de l'onglet Entraîner.
+    gr.Blocks courant) et, pour les jeux, à l'ouverture de l'onglet Fine-tuner.
     """
     store = store or JobStore()
     mark_codecs_loaded({j.id for j in visible_jobs(store) if j.status == "done"})
@@ -1137,16 +1212,19 @@ def build_tabs(store=None, tabs=None):
         return [gr.Tabs(selected=tab_id)] if tabs is not None else []
 
     # ------------------------------------------------ Entraîner
-    with gr.Tab("1. Entraîner", id="entrainement") as tab_train:
-        ui_style.intro("**Spécialisez un modèle de compression pré-entraîné sur vos images.** Partez d'un préréglage, "
-                       "choisissez un split, ajustez si besoin, puis lancez. Un modèle est fine-tuné pour chaque λ coché "
-                       "(aucun : le λ de la qualité).",
+    with gr.Tab("1. Fine-tuner", id="entrainement") as tab_train:
+        ui_style.intro("**Spécialisez un modèle de compression pré-entraîné (Ballé 2018) sur vos images.** Partez d'un "
+                       "préréglage, choisissez un split, ajustez si besoin, puis lancez. Un modèle est fine-tuné pour "
+                       "chaque λ coché (aucun : le λ de la qualité).",
                        "l'onglet **2. Suivre** s'ouvre tout seul pour montrer la progression.")
         with gr.Row():
             with gr.Column(scale=1, min_width=320):
                 with ui_style.card("Point de départ"):
                     t_preset = gr.Radio(list(PRESET_CHOICES), value=next(iter(PRESET_CHOICES)), label="Préréglage",
-                                        info="Remplit les réglages ; vous pouvez ensuite les modifier.")
+                                        info="Remplit les réglages ; vous pouvez ensuite les modifier. L'échelle de "
+                                        "débit crée 5 modèles d'une même série.")
+                    t_init = gr.Dropdown(finetuned_choices(), value=None, visible=False, label="Modèle fine-tuné de départ",
+                                         info="Checkpoint (bmshj2018-..._ft<n>.pt) dont la récupération repart.")
                     with gr.Row():
                         t_name = gr.Textbox(label="Nom du run", placeholder="lune-essai-1",
                                             info="Regroupe les modèles de cet entraînement.")
@@ -1180,7 +1258,8 @@ def build_tabs(store=None, tabs=None):
                     t_quality = gr.Dropdown(QUALITY_CHOICES, value=first["quality"], label="Qualité de départ",
                                             info="1 = débit le plus bas ; fixe N, M et le λ par défaut.")
                     t_lambdas = gr.CheckboxGroup(LAMBDA_CHOICES, value=first["lambdas"], label="Valeurs de λ",
-                                                 info="Perte λ·255²·MSE + bpp (λ_2017 = λ · 65 025). Aucun coché : "
+                                                 info="Convention CompressAI : perte λ·255²·MSE + bpp. Ancienne "
+                                                 "convention (Ballé 2017) : λ_2017 = λ · 65 025. Aucun coché : "
                                                  "le λ de la qualité.")
                     t_steps = gr.Number(value=first["steps"], precision=0, minimum=1, label="Nombre de pas",
                                         info="Durée du fine-tuning : plus de pas, plus de temps de calcul.")
@@ -1202,7 +1281,7 @@ def build_tabs(store=None, tabs=None):
                 t_go = gr.Button("Lancer l'entraînement", variant="primary", elem_classes="main-action")
                 t_result = gr.Markdown()
     form = [t_preset, t_name, t_author, t_split, t_mode, t_base, t_quality, t_lambdas, t_steps, t_batch, t_lr,
-            t_crop, t_patches, t_seed]
+            t_crop, t_patches, t_seed, t_init]
 
     # ------------------------------------------------ Suivre
     with gr.Tab("2. Suivre", id="suivi"):
@@ -1222,7 +1301,8 @@ def build_tabs(store=None, tabs=None):
                         s_requeue = gr.Button("Relancer")
                         s_dup = gr.Button("Dupliquer la configuration")
                     ui_style.hint("**Relancer** reprend à la dernière sauvegarde un entraînement échoué, annulé ou "
-                                  "interrompu. **Dupliquer** recopie ses réglages dans l'onglet Entraîner.")
+                                  "interrompu (pas pour un ancien entraînement « historique »). **Dupliquer** recopie ses "
+                                  "réglages dans l'onglet Fine-tuner.")
                     s_msg = gr.Markdown()
                     ui_style.hint("**Modèle entraîné** (checkpoint .pt, à télécharger) :")
                     s_file = gr.File(label="Modèle entraîné (checkpoint .pt, à télécharger)", show_label=False,
@@ -1293,7 +1373,9 @@ def build_tabs(store=None, tabs=None):
         except ValueError as e:
             raise gr.Error(str(e)) from None
         vals.pop("preset", None)
-        return _form_updates(vals, splits_now())[1:]
+        ups = _form_updates(vals, splits_now())[1:]
+        ups[-1] = gr.update(visible=needs_init_from(preset), choices=finetuned_choices())
+        return ups
 
     # Splits existants à l'instant (chemins).
     def splits_now():
@@ -1316,7 +1398,7 @@ def build_tabs(store=None, tabs=None):
         try:
             ids = launch_jobs(store, v["name"], v["author"], v["split"], v["mode"], v["base"], v["quality"],
                               v["lambdas"], v["steps"], v["batch_size"], v["lr"], v["crop"], v["n_patches"],
-                              v["seed"], preset=v["preset"])
+                              v["seed"], preset=v["preset"], init_from=v["init_from"])
         except ValueError as e:
             raise gr.Error(str(e)) from None
         txt = "Entraînements créés : " + ", ".join(f"n°{i}" for i in ids) + "."
@@ -1362,14 +1444,14 @@ def build_tabs(store=None, tabs=None):
         names = splits_now()
         if vals["split"] not in names:
             gr.Warning(f"Le split « {vals['split']} » n'existe plus : choisissez-en un autre.")
-        gr.Info("Configuration copiée dans l'onglet Entraîner.")
+        gr.Info("Configuration copiée dans l'onglet Fine-tuner.")
         return _form_updates(vals, names) + go("entrainement")
 
     s_cancel.click(on_cancel, [s_pick, s_confirm], [s_msg, s_confirm])
     s_requeue.click(on_requeue, s_pick, s_msg)
     s_dup.click(on_dup, s_pick, form + nav)
 
-    # Ouverture de l'onglet Entraîner : jeux et splits créés depuis une autre session.
+    # Ouverture de l'onglet Fine-tuner : jeux et splits créés depuis une autre session.
     def on_train_tab(current, current_split):
         return choice_update(dataset_choices(), current), choice_update(split_choices(), current_split)
 
