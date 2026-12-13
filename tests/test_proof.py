@@ -1,4 +1,6 @@
 """Tests des fonctions pures de la preuve de compression (sans réseau)."""
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -128,3 +130,72 @@ def test_split_test_sets_become_bench_datasets(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "TRAIN_DIR", tmp_path / "data" / "train")
     sets = images.split_test_sets()
     assert list(sets) == ["lunaire-t (test)"] and [p.name for p in sets["lunaire-t (test)"]] == ["x.png"]
+
+
+# ---------------------------------------------------------------- vue « débit minimal »
+
+J2K = curve("jpeg2000", "JPEG 2000", "gris", [0.2, 0.4, 0.8, 1.6], [24, 27, 30, 33])
+MODEL = curve("bmshj2018-factorized", "Modèle", "gris", [0.1, 0.2, 0.4, 0.8], [26, 29, 32, 35])
+
+
+def test_min_rate_at_floor_and_never():
+    c = pd.DataFrame({"bpp": [0.8, 0.2, 0.4], "psnr": [30.0, 26.0, 28.5]})
+    assert proof.min_rate_at_floor(c, "psnr", 28.0) == (0.4, 28.5)
+    assert np.isnan(proof.min_rate_at_floor(c, "psnr", 40.0)[0])
+
+
+def test_rate_and_quality_interpolation_without_extrapolation():
+    c = pd.DataFrame({"bpp": [0.2, 0.4, 0.8], "psnr": [24.0, 27.0, 30.0]})
+    assert proof.quality_at_rate(c, "psnr", 0.4) == (27.0, "")
+    assert abs(proof.quality_at_rate(c, "psnr", math.sqrt(0.2 * 0.4))[0] - 25.5) < 1e-9
+    assert proof.quality_at_rate(c, "psnr", 0.1) == (None, "hors plage")
+    assert proof.quality_at_rate(c, "psnr", 1.0) == (None, "hors plage")
+    assert abs(proof.rate_at_quality(c, "psnr", 28.5)[0] - math.sqrt(0.4 * 0.8)) < 1e-9
+    assert proof.rate_at_quality(c, "psnr", 31)[1] == "hors plage"
+    assert proof.rate_at_quality(c, "psnr", 20)[1] == "hors plage"
+
+
+def test_minimal_rate_table_sorted_winner_and_gain():
+    df, verdict = proof.minimal_rate_table(agg_of(J2K, MODEL), "psnr", 28.0)
+    assert list(df["série"]) == ["★ Modèle", "JPEG 2000"]
+    assert df.iloc[0]["débit minimal (bpp)"] == 0.2          # PSNR 29 dès 0,2 bpp
+    assert df.iloc[0]["taux"] == 40.0
+    assert df.iloc[0]["gain vs JPEG 2000"].endswith("%")
+    assert "Modèle" in verdict and "moins que JPEG 2000" in verdict
+    assert "BPG" not in " ".join(df.columns)                 # BPG absent : pas de colonne
+
+
+def test_minimal_rate_never_reached_goes_last():
+    df, verdict = proof.minimal_rate_table(agg_of(J2K, MODEL), "psnr", 34.0)
+    assert df.iloc[0]["série"] == "★ Modèle" and df.iloc[1]["débit minimal (bpp)"] == "jamais atteint"
+    _, v = proof.minimal_rate_table(agg_of(J2K, MODEL), "psnr", 60.0)
+    assert "aucune série" in v
+
+
+def test_minimal_rate_without_j2k_single_level_and_non_monotone():
+    odd = curve("m", "Zigzag", "rgb", [0.1, 0.2, 0.4, 0.8], [30, 25, 29, 33])
+    one = curve("u", "Un seul", "rgb", [0.5], [31])
+    df, verdict = proof.minimal_rate_table(agg_of(odd, one), "psnr", 28.0)
+    assert "gain vs JPEG 2000" not in df.columns
+    assert df.iloc[0]["série"] == "★ Zigzag" and df.iloc[0]["débit minimal (bpp)"] == 0.1
+    assert df.iloc[0]["taux"] == 240.0 and "x240.0" in verdict
+    df, _ = proof.minimal_rate_table(agg_of(J2K, one), "psnr", 28.0)
+    row = df[df["série"] == "★ Un seul"].iloc[0]
+    assert row["débit minimal (bpp)"] == 0.5
+
+
+def test_minimal_rate_ms_ssim_nan_and_unit():
+    nan = curve("a", "Petit", "gris", [0.2, 0.4, 0.8], [30, 32, 34], ssims=[np.nan] * 3)
+    df, text = proof.minimal_rate_table(agg_of(nan), "ms_ssim_db")
+    assert df.empty and "176" in text
+    ok = curve("a", "Grand", "gris", [0.2, 0.4, 0.8], [30, 32, 34], ssims=[0.95, 0.97, 0.99])
+    df, _ = proof.minimal_rate_table(agg_of(ok), "ms_ssim_db")           # 15 dB = 0,968 : atteint à 0,4 bpp
+    assert df.iloc[0]["débit minimal (bpp)"] == 0.4
+    assert "15 dB" in proof.MINIMAL_HELP
+
+
+def test_minimal_rate_empty_and_bad_metric():
+    assert proof.minimal_rate_table(pd.DataFrame())[0].empty
+    import pytest
+    with pytest.raises(ValueError):
+        proof.minimal_rate_table(agg_of(J2K), "ssim")
