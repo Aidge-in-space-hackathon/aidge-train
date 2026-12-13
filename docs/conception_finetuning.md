@@ -2,7 +2,7 @@
 
 Document de référence de la refonte « fine-tuning ». **Il fait foi** pour l'implémentation : configuration, convention de λ, adaptation gris, boucle, checkpoints, données, validation et élagage. Il remplace `conception_entrainement.md` pour la partie modèle ; la file SQLite, le worker, les codes de retour et la reprise restent décrits par `conception_entrainement.md`, qui garde sa valeur pour eux. L'optimisation Aidge reste décrite par `conception_optimisation.md`, complété au § 11. Tout écart se signale dans le compte rendu au lieu de changer le contrat en silence.
 
-Statut : **proposition du 13 décembre 2026, en attente de validation** (vague 0). Calendrier : vague 1 (P0) le 20 décembre, vague 2 (P1) le 24, vague 3 (P2) si le temps le permet ; rien de ce qui n'est pas prêt le 27 décembre n'entre dans les livrables du 31.
+Statut : **validée le 13 décembre 2026** (décisions de l'utilisateur intégrées aux § 2, § 9, § 10 et § 14). Calendrier : vague 1 (P0) le 20 décembre, vague 2 (P1) le 24, vague 3 (P2) si le temps le permet ; rien de ce qui n'est pas prêt le 27 décembre n'entre dans les livrables du 31.
 
 Branche de travail `feature/finetune` ; le code d'avant la refonte est figé sur la branche `aidge-train-V1`.
 
@@ -27,14 +27,14 @@ Constat de code : `codecs/classical.py` utilise **déjà** OpenJPEG irréversibl
 
 Décisions de la consigne (non rediscutées) : fine-tuning à la place du from scratch ; bases `bmshj2018-factorized` (voie carte) et `bmshj2018-hyperprior` (référence) ; une voie gris et une voie RGB ; débit le plus bas sous un plancher de qualité ; validation contre JPEG 2000, BPG, JPEG et le modèle de base ; élagage, récupération, PTQ mixte, QAT en P2.
 
-Décisions prises ici, **à valider** :
+Décisions prises au spike, **validées le 13 décembre 2026** :
 
 1. **Pas de migration de schéma.** Un job de fine-tuning garde `kind = 'train'` ; il se reconnaît à la clé `base` de son `config_json`. Les anciens jobs (sans `base`) s'affichent « historique (Ballé 2017) », restent lisibles, et ne peuvent plus être relancés (`requeue` refusé avec un message). La référence « modèle de base » est une métrique `eval` au pas 0 portant `"reference": "base"`. `jobs.SCHEMA_VERSION` reste 2, donc pas de retour en arrière impossible en production.
-2. **`update(force=True)` n'a pas d'équivalent à stocker.** Nos tables de codage ne sont pas dans le checkpoint : `coding.LatentCoding.tables()` les calcule depuis le modèle (médianes = quantile central appris) et les met en cache sur l'objet (`model._ais_tables`). Le contrat devient : (a) l'optimiseur auxiliaire entraîne `quantiles` ; (b) le cache `_ais_tables` est supprimé avant toute évaluation à débit réel et avant chaque sauvegarde ; (c) avant d'écrire le checkpoint final, un aller-retour codage/décodage arithmétique réel sur une image de validation doit redonner exactement `round(y - médiane)`, sinon le job échoue (code 1).
-3. **Élagage sur le factorisé seulement.** L'hyperprior reste la référence non élaguée (l'élagage de M toucherait aussi h_a et h_s).
+2. **`update(force=True)` n'a pas d'équivalent à stocker.** Nos tables de codage ne sont pas dans le checkpoint : `coding.LatentCoding.tables()` les calcule depuis le modèle (médianes = quantile central appris) et les met en cache sur l'objet (`model._ais_tables`). Le contrat devient : (a) l'optimiseur auxiliaire entraîne `quantiles` ; (b) le cache `_ais_tables` est supprimé avant toute évaluation à débit réel et avant chaque sauvegarde ; (c) avant d'écrire le checkpoint final, un aller-retour de bout en bout sur une image de validation : codage arithmétique réel de l'image (train binaire complet, en-tête compris), décodage de ce train binaire seul, puis comparaison des symboles décodés à `round(y - médiane)` (égalité exacte) et de l'image décodée à `g_s(ŷ)` (égalité exacte, même modèle, même device CPU). Un écart fait échouer le job (code 1). Le test de la boucle vérifie ce contrôle sur un modèle fine-tuné quelques pas, et vérifie qu'un modèle dont les quantiles sont faussés après coup est bien refusé.
+3. **Élagage sur le factorisé seulement**, pour tenir le 27 décembre. L'hyperprior reste la référence non élaguée. Le format `pruned` et le code d'élagage restent génériques (une fonction par axe, N puis M, et la liste des couches touchées par chaque axe décrite par l'architecture), pour que l'élagage des canaux M du latent arrive en vague 2 sans changer le format des checkpoints.
 4. **Nombre de canaux uniforme après élagage** : toutes les couches cachées passent à N', le latent à M', avec des indices gardés propres à chaque couche. L'architecture reste `FactorizedPrior2018(N', M', in_ch)`, donc Aidge, l'export C et le banc n'ont rien de nouveau à apprendre.
 5. **AMP désactivée par défaut**, à réactiver seulement si la mesure GPU (§ 12) montre un gain sans perte non finie.
-6. **PCAM en gris par superpixel 2×2** : chaque bloc RGGB de la mosaïque 2A/2B donne un pixel (R, (G1+G2)/2, B), puis la luminance BT.601, soit une image 1176×864 sur 8 bits (la même résolution que les images descendues en gris par le rover). L'ordre exact de la mosaïque est vérifié sur un fichier en vague 1. La voie RGB n'utilise que le niveau 2C.
+6. **PCAM : 2C d'abord.** Quand une prise existe au niveau 2C (couleur 8 bits dématricée), c'est elle qu'on utilise : telle quelle en RGB, en luminance BT.601 pour le gris. Sinon, et pour le gris seulement, le niveau 2B (à défaut 2A) est converti par superpixel 2×2 : chaque bloc de la mosaïque de Bayer donne un pixel (R, (G1+G2)/2, B), puis la luminance BT.601, soit 1176×864 sur 8 bits (la résolution des images descendues en gris par le rover). L'ordre exact de la mosaïque est lu dans l'étiquette ou vérifié sur un fichier en vague 1. La voie RGB n'utilise jamais 2A/2B. Le nom de chaque image convertie garde son niveau d'origine (`..._2C.png`, `..._2B.png`).
 
 ## 3. `FinetuneConfig` (`aidge_in_space/training/config.py`)
 
@@ -110,7 +110,7 @@ Test obligatoire (`tests/test_finetune.py`, sans réseau : poids aléatoires per
 
 ## 9. Données lunaires et splits
 
-- `dataset_catalog.CATALOG` : Curiosity et l'analogue DFKI existent. Ajout en vague 1 de `change3-pcam` : un sous-ensemble fixe de fichiers 2B (gris) et 2C (couleur) du miroir CASDC, chaque fichier épinglé par URL et SHA-256, choisi pour couvrir plusieurs stations du rover. Conversion à l'import : lecture de l'étiquette PDS3 attachée (pointeur `^IMAGE`, `LINES`, `LINE_SAMPLES`, `SAMPLE_BITS`) plutôt que des tailles d'en-tête codées en dur ; superpixel 2×2 pour le gris (décision 6) ; `training.imaging.to_8bit` pour le 16 bits.
+- `dataset_catalog.CATALOG` : Curiosity et l'analogue DFKI existent. Ajout en vague 1 de `change3-pcam` (téléchargement à la demande, rien dans le dépôt ; l'entrée du catalogue et l'interface affichent la source, la citation demandée par le CNSA et le NAOC, et l'absence de licence explicite) : un sous-ensemble fixe de fichiers 2B (gris) et 2C (couleur) du miroir CASDC, chaque fichier épinglé par URL et SHA-256, choisi pour couvrir plusieurs stations du rover. Conversion à l'import : lecture de l'étiquette PDS3 attachée (pointeur `^IMAGE`, `LINES`, `LINE_SAMPLES`, `SAMPLE_BITS`) plutôt que des tailles d'en-tête codées en dur ; superpixel 2×2 pour le gris (décision 6) ; `training.imaging.to_8bit` pour le 16 bits.
 - Real Chang'e Lunar Landscape Dataset : import manuel par « Ajouter des images », jamais de téléchargement automatique.
 - **Splits** : `splits/<nom>.json`, versionné, sans aucune image :
 
@@ -130,7 +130,7 @@ Test obligatoire (`tests/test_finetune.py`, sans réseau : poids aléatoires per
 - Docker : l'étape de compilation de `bpg.Dockerfile` est ajoutée au `Dockerfile` (étape multi-étapes, seuls `bpgenc` et `bpgdec` sont copiés dans l'image finale).
 - Mesures : débit réel du train binaire, taux de compression (8 ou 24 / bpp), PSNR, MS-SSIM, temps d'encodage sur 1 thread. BD-rate contre JPEG 2000 et contre le modèle de base (4 niveaux au moins, courbes monotones, sinon refus motivé comme aujourd'hui).
 - Préréglage « Preuve de compression » : test lunaire du split + Kodak, tous les codecs, courbes débit/PSNR et débit/MS-SSIM, tableau de BD-rate, export CSV.
-- Vue « débit minimal » : pour chaque série, le plus bas débit mesuré qui respecte `quality_floor` (métrique `psnr` ou `ms_ssim`, seuil réglable ; **défaut provisoire PSNR 28 dB sur le test lunaire, à confirmer**), puis le PSNR de JPEG 2000 au même débit (interpolation sur sa courbe). Repère : sur kodim01 en gris, le modèle q1 de base donne 24,9 dB, sous ce plancher ; les images lunaires, plus lisses, devraient faire mieux.
+- Vue « débit minimal » : pour chaque série, le plus bas débit mesuré qui respecte `quality_floor` (métrique `psnr` ou `ms_ssim`, seuil réglable ; **défaut PSNR 28 dB sur le test lunaire**, validé, réglable dans l'interface et la config ; MS-SSIM et BD-rate restent affichés dans les courbes et les tableaux), puis le PSNR de JPEG 2000 au même débit (interpolation sur sa courbe). Repère : sur kodim01 en gris, le modèle q1 de base donne 24,9 dB, sous ce plancher ; les images lunaires, plus lisses, devraient faire mieux.
 
 ## 11. Optimisation (onglet 5)
 
@@ -179,9 +179,9 @@ Le tableau produit (pas/s, images/s, pic mémoire, perte finie, pour factorisé 
 
 Fin de chaque vague : `testeur` (suite complète, `ruff`), `redacteur` (docstrings, `CLAUDE.md`, docs), `relecteur` (rapport de risques), PR vers `dev`.
 
-## 14. Questions ouvertes
+## 14. Décisions de l'utilisateur (13 décembre 2026)
 
-1. Plancher de qualité par défaut : PSNR 28 dB sur le test lunaire, ou MS-SSIM ?
-2. PCAM sans licence explicite (citation demandée seulement) : accepte-t-on de l'inscrire au catalogue (téléchargement à la demande, rien de redistribué) ?
-3. Décision 1 (pas de migration, `kind = 'train'` conservé) et décision 3 (élagage du factorisé seulement) : d'accord ?
-4. Mesure GPU : la commande du § 12 est à lancer sur le homelab.
+1. Plancher : PSNR 28 dB sur le test lunaire par défaut, réglable ; MS-SSIM et BD-rate affichés partout.
+2. PCAM au catalogue, téléchargement à la demande, source et absence de licence explicite mentionnées ; 2C en priorité, 2A/2B convertis en gris sinon (décision 6).
+3. Pas de migration SQLite (décision 1) ; contrôle de bout en bout du train binaire avant le checkpoint (décision 2) ; élagage du factorisé seulement, structure prête pour M en vague 2 (décision 3).
+4. Mesure GPU : lancée par l'utilisateur sur le homelab (§ 12), résultat à reporter ici.
