@@ -25,8 +25,9 @@ LEVEL_PRIORITY = ("2C", "2B", "2A")
 LUMA_601 = (0.299, 0.587, 0.114)
 ## SAMPLE_TYPE gérés (petit boutisme ; UNSIGNED_INTEGER sans précision n'est lu qu'en 8 bits, voir parse_label).
 SAMPLE_TYPES = ("LSB_UNSIGNED_INTEGER", "UNSIGNED_INTEGER")
-## Rangement des bandes géré pour une image couleur : les trois valeurs d'un pixel se suivent.
-BAND_STORAGE = "PIXEL_INTERLEAVED"
+## Rangements des bandes gérés pour une image couleur : les trois valeurs d'un pixel se suivent. Les 2C de PCAM
+## déclarent SAMPLE_INTERLEAVED (terme PDS3, vérifié sur le miroir CASDC) ; PIXEL_INTERLEAVED est accepté comme synonyme.
+BAND_STORAGE = ("SAMPLE_INTERLEAVED", "PIXEL_INTERLEAVED")
 ## Prise : identifiant sans le niveau, par exemple « PCAML-C-001_SCI_N_20131224185403_0006 ».
 _SHOT = re.compile(r"^(?P<shot>.+?)_A_(?P<level>2[ABC])$")
 
@@ -65,8 +66,8 @@ def parse_label(head):
     if out["sample_type"] not in SAMPLE_TYPES:
         raise ValueError(f"Format PDS3 non géré : SAMPLE_TYPE {out['sample_type']} (gérés : "
                          f"{', '.join(SAMPLE_TYPES)}). Un type MSB donnerait une image fausse.")
-    if out["bands"] > 1 and storage and storage != BAND_STORAGE:
-        raise ValueError(f"Format PDS3 non géré : BAND_STORAGE_TYPE {storage} (seul {BAND_STORAGE} est géré, "
+    if out["bands"] > 1 and storage and storage not in BAND_STORAGE:
+        raise ValueError(f"Format PDS3 non géré : BAND_STORAGE_TYPE {storage} (gérés : {', '.join(BAND_STORAGE)}, "
                          "les bandes non entrelacées donneraient une image fausse).")
     if out["sample_type"] == "UNSIGNED_INTEGER" and out["sample_bits"] == 16:
         raise ValueError("Format PDS3 non géré : SAMPLE_TYPE UNSIGNED_INTEGER en 16 bits (ordre des octets inconnu).")

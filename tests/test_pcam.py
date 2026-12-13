@@ -72,8 +72,10 @@ def test_bandes_non_entrelacees_refusees(tmp_path):
     for storage in ("BAND_SEQUENTIAL", "LINE_INTERLEAVED"):
         with pytest.raises(ValueError, match=storage):
             pcam.read_product(make_pds(tmp_path / "x.IMG", "2C", rgb, extra=[f"  BAND_STORAGE_TYPE = {storage}"]))
-    _, pixels = pcam.read_product(make_pds(tmp_path / "ok.IMG", "2C", rgb, extra=["  BAND_STORAGE_TYPE = PIXEL_INTERLEAVED"]))
-    assert np.array_equal(pixels, rgb)
+    for storage in pcam.BAND_STORAGE:              # SAMPLE_INTERLEAVED : valeur réelle des 2C du miroir CASDC
+        _, pixels = pcam.read_product(make_pds(tmp_path / f"{storage}.IMG", "2C", rgb,
+                                               extra=[f"  BAND_STORAGE_TYPE = {storage}"]))
+        assert np.array_equal(pixels, rgb)
     two = np.zeros((2, 2, 2), np.uint8)
     with pytest.raises(ValueError, match="2 bandes"):
         pcam.read_product(make_pds(tmp_path / "deux.IMG", "2C", two))
