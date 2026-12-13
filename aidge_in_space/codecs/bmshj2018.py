@@ -3,8 +3,8 @@
 Les poids (entraînés en RGB pour la MSE, 8 niveaux de qualité) sont téléchargés au premier usage
 dans outputs/weights. Les architectures sont réimplémentées dans aidge_in_space.nn.
 
-Les checkpoints de la plateforme de fine-tuning (outputs/checkpoints/bmshj2018-*_ft*.pt) sont regroupés
-en séries : une par (base, canaux, N, M, nom du run), un niveau par λ, du plus bas au plus haut débit.
+Les checkpoints de la plateforme de fine-tuning (outputs/checkpoints/bmshj2018-*_ft*.pt) qui portent la clé
+@c roundtrip (checkpoint final dont le contrôle de bout en bout a réussi) sont regroupés en séries : une par (base, canaux, N, M, nom du run), un niveau par λ, du plus bas au plus haut débit.
 Une série grise n'est proposée qu'en mode gris (pas de réplication sur 3 canaux).
 """
 import torch
@@ -49,6 +49,9 @@ URLS = {
 FT_PATTERN = "bmshj2018-*_ft*.pt"
 ## Nom affiché de chaque base.
 BASE_LABELS = {"factorized": "factorisé", "hyperprior": "hyperprior"}
+## Cache de checkpoint_entry() : chemin -> ((mtime_ns, taille), résultat), pour ne pas relire les fichiers
+## (états d'Adam compris) à chaque découverte des codecs.
+_ENTRY_CACHE = {}
 
 
 def channels(quality):
@@ -188,10 +191,56 @@ class FineTuned2018(LearnedCodec):
         return f"N={self.N}, M={self.M}"
 
 
-def finetuned_codecs(ckpt_dir=None):
-    """! @brief Une série par (base, canaux, N, M, nom du run) parmi les checkpoints de fine-tuning.
+def is_verified(ck):
+    """! @brief Vrai si le checkpoint porte un contrôle de bout en bout réussi (clé @c roundtrip, @c ok vrai).
 
-    Les fichiers illisibles sont signalés et ignorés. Une clé de série déjà prise reçoit un suffixe @c -2, @c -3...
+    Seul le checkpoint final d'un fine-tuning la porte : un checkpoint périodique, ou celui d'un job sorti
+    en échec (code 1), ne l'a pas.
+    @param ck  Checkpoint (dictionnaire de torch.load).
+    @return Booléen.
+    """
+    rt = ck.get("roundtrip") if isinstance(ck, dict) else None
+    return isinstance(rt, dict) and rt.get("ok") is True
+
+
+def checkpoint_entry(path):
+    """! @brief Métadonnées d'un checkpoint de fine-tuning vérifié, mises en cache par (mtime, taille).
+
+    Le fichier est lu en @c mmap (rien n'est copié en mémoire hors des clés lues) ; seules quelques valeurs
+    sont gardées.
+    @param path  Fichier du checkpoint.
+    @return Couple (clé de série (base, in_ch, N, M, nom du run), entrée de FineTuned2018), ou None si le
+            checkpoint n'est pas vérifié (pas de clé @c roundtrip).
+    @throws Exception si le fichier est illisible ou n'est pas un checkpoint de fine-tuning.
+    """
+    st = path.stat()
+    stamp = (st.st_mtime_ns, st.st_size)
+    hit = _ENTRY_CACHE.get(path)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    ck = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    try:
+        result = None
+        if is_verified(ck):
+            base, in_ch, N, M = checkpoint_arch(ck)
+            cfg, run = ck["cfg"], ck.get("run") or {}
+            entry = {"path": path, "lmbda": float(cfg["lmbda"]), "quality": int(cfg.get("quality", 0)),
+                     "step": int(ck.get("step", 0)), "steps": int(cfg.get("steps", 0)),
+                     "job_id": run.get("job_id"), "author": str(run.get("author") or "")}
+            result = ((base, in_ch, N, M, str(run.get("name") or "") or "run"), entry)
+    finally:
+        del ck                  # libère le mmap (sous Windows, un fichier projeté bloque os.replace)
+    _ENTRY_CACHE[path] = (stamp, result)
+    return result
+
+
+def finetuned_codecs(ckpt_dir=None):
+    """! @brief Une série par (base, canaux, N, M, nom du run) parmi les checkpoints de fine-tuning vérifiés.
+
+    Seuls les checkpoints qui portent la clé @c roundtrip (checkpoint final, contrôle de bout en bout réussi)
+    sont retenus : un checkpoint périodique ou celui d'un job en échec n'entre ni dans le banc ni dans la
+    preuve. Les fichiers illisibles sont signalés et ignorés. Une clé de série déjà prise reçoit un suffixe
+    @c -2, @c -3...
     @param ckpt_dir  Dossier des checkpoints ; None : config.CKPT_DIR (lu à l'appel).
     @return Liste de FineTuned2018.
     """
@@ -199,16 +248,13 @@ def finetuned_codecs(ckpt_dir=None):
     groups = {}
     for path in sorted(ckpt_dir.glob(FT_PATTERN)):
         try:
-            ck = torch.load(path, map_location="cpu", weights_only=True)
-            base, in_ch, N, M = checkpoint_arch(ck)
-            cfg, run = ck["cfg"], ck.get("run") or {}
-            entry = {"path": path, "lmbda": float(cfg["lmbda"]), "quality": int(cfg.get("quality", 0)),
-                     "step": int(ck.get("step", 0)), "steps": int(cfg.get("steps", 0)),
-                     "job_id": run.get("job_id"), "author": str(run.get("author") or "")}
+            hit = checkpoint_entry(path)
         except Exception as e:
             print(f"Checkpoint ignoré ({path.name}) : {e}")
             continue
-        name = str(run.get("name") or "") or "run"
+        if hit is None:
+            continue
+        (base, in_ch, N, M, name), entry = hit
         groups.setdefault((base, in_ch, N, M, slug(name)), {"series": name, "entries": []})["entries"].append(entry)
     found, used = [], set()
     for (base, in_ch, N, M, _), g in groups.items():
