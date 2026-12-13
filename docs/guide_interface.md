@@ -125,7 +125,7 @@ Un split est un petit fichier versionné dans le dépôt, `splits/<nom>.json`, s
 
 Un dossier n'apparaît que dans un seul de ces ensembles, et au moins un site est réservé au test. Deux splits lunaires sont fournis :
 
-- `lunaire-gris-v1` (gris) : stations PCAM 0005 et 0006 pour l'entraînement, 0007 pour la validation, 0008 pour le test ;
+- `lunaire-gris-v1` (gris) : station PCAM 0006 pour l'entraînement, 0007 pour la validation, 0008 pour le test (la station 0005, brute et sombre, est écartée pour l'instant) ;
 - `lunaire-rgb-v1` (couleur) : station 0006 pour l'entraînement, 0007 pour la validation, 0008 pour le test (la station 0005 n'a que du gris).
 
 Chaque split crée aussi un jeu de test pour les onglets 3 et 4, sous le nom « <nom du split> (test) ». Kodak reste un second jeu de test.

@@ -122,6 +122,8 @@ Test obligatoire (`tests/test_finetune.py`, sans réseau : poids aléatoires per
   - station-0006 (24 déc. 2013) : 28 prises 2C ; station-0007 (12 janv. 2014) : 28 prises 2C ; station-0008 (13 janv. 2014) : 28 prises 2C.
   - Règle : parmi les prises caméra gauche et droite pleine résolution (« C ») de la séquence, 28 prises réparties régulièrement sur les 112 2C ; pas de prises sous-échantillonnées « Q » ; 2C avant 2B avant 2A pour une même prise ; une station entière va dans un seul ensemble des splits (suggestion : 0008 en test).
   - Ordre de Bayer établi par corrélation avec le 2C : RGGB (R en haut à gauche), absent de l'étiquette.
+  - **station-0005 exclue des splits** (relecture de fin de vague 1) : un 2B est une mosaïque linéaire brute, sans courbe tonale ; converti, il sort sombre (moyenne 29,6/255 contre 78 à 87 pour les 2C) et ne ressemble ni à la validation ni au test. Elle reste au catalogue ; une conversion 2B avec courbe tonale (échelle fixe 10 bits puis gamma) est une piste de vague 2.
+  - Splits versionnés : `lunaire-gris-v1` et `lunaire-rgb-v1`, tous deux station-0006 en train, 0007 en val, 0008 en test.
 - Real Chang'e Lunar Landscape Dataset : import manuel par « Ajouter des images », jamais de téléchargement automatique.
 - **Splits** : `splits/<nom>.json`, versionné, sans aucune image :
 
@@ -173,10 +175,10 @@ Recette `mixte` existante (conv INT8, GDN float, contrôle d'export bloquant à 
 
 ## 12. GPU du homelab
 
-Le worker (`docker-compose.prod.gpu.yml`) reste le seul processus qui réserve la RTX 2060 SUPER. Batch par défaut 8 tuiles 256×256, à confirmer par la mesure. Commande à lancer sur la VM, **worker au repos** (aucun job en cours) :
+Le worker (`docker-compose.prod.gpu.yml`) reste le seul processus qui réserve la RTX 2060 SUPER. Batch par défaut 8 tuiles 256×256, à confirmer par la mesure. Commande à lancer sur la VM, **worker au repos** (aucun job en cours). Le script est épinglé sur un commit relu, jamais sur une branche : un push ne peut pas changer ce qui s'exécute dans le conteneur de production.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Aidge-in-space-hackathon/aidge-train/feature/finetune/scripts/spike_finetune/gpu.py \
+curl -fsSL https://raw.githubusercontent.com/Aidge-in-space-hackathon/aidge-train/16f9ba352c19bf048766ad578c0776579120c6dc/scripts/spike_finetune/gpu.py \
   | docker exec -i "$(docker ps -qf label=com.docker.compose.project=aidge-train-prod -f label=com.docker.compose.service=worker)" python -
 ```
 

@@ -143,8 +143,8 @@ def sources_hint(sources):
     @return Texte Markdown.
     """
     if not sources:
-        return ("**Aucun modèle Ballé 2017 entraîné n'est disponible.** Fine-tunez-en un dans **1. Fine-tuner** (ou copiez un "
-                "`.pt` dans `outputs/checkpoints/`) : il apparaîtra ici à la prochaine ouverture de l'onglet.")
+        return ("**Aucun modèle Ballé 2017 n'est disponible.** Cet onglet n'optimise encore que les anciens checkpoints "
+                "Ballé 2017 (copiez un `.pt` dans `outputs/checkpoints/`) ; les modèles fine-tunés y arrivent en vague 2.")
     return ("Un job par modèle coché. Cochez plusieurs λ du même entraînement pour obtenir une courbe, et au moins 4 pour "
             "un BD-rate.")
 
