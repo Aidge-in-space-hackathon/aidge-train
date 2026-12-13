@@ -111,7 +111,8 @@ class Job:
     name: str
     ## Auteur (peut être vide).
     author: str
-    ## TrainConfig.to_dict() ou OptimConfig.to_job(), relu depuis config_json.
+    ## FinetuneConfig.to_job() ou OptimConfig.to_job(), relu depuis config_json (TrainConfig.to_dict() pour un
+    ## ancien job Ballé 2017, sans clé @c base : voir is_legacy()).
     config: dict
     ## Nombre de canaux (1 = gris, 3 = RGB) ; pour une optimisation, ceux du checkpoint source.
     in_ch: int
@@ -171,20 +172,30 @@ def _is_number(v) -> bool:
 
 
 def _max_run_id(ckpt_dir: Path) -> int:
-    """! @brief Plus grand N des checkpoints bls2017_*_run{N}.pt d'un dossier.
+    """! @brief Plus grand N des checkpoints bls2017_*_run{N}.pt et bmshj2018-*_ft{N}.pt d'un dossier.
     @param ckpt_dir Dossier des checkpoints (peut ne pas exister).
     @return Le plus grand N trouvé, 0 s'il n'y en a pas.
     """
     best = 0
     try:
-        names = [p.name for p in Path(ckpt_dir).glob("bls2017_*_run*.pt")]
+        names = [p.name for p in Path(ckpt_dir).glob("*.pt")]
     except OSError:
         return 0
     for name in names:
-        m = re.fullmatch(r"bls2017_.*_run(\d+)\.pt", name)
+        m = re.fullmatch(r"bls2017_.*_run(\d+)\.pt", name) or re.fullmatch(r"bmshj2018-.*_ft(\d+)\.pt", name)
         if m:
             best = max(best, int(m.group(1)))
     return best
+
+
+def is_legacy(job: Job) -> bool:
+    """! @brief Vrai pour un ancien entraînement Ballé 2017 (depuis zéro) : job @c train sans clé @c base.
+
+    Un tel job reste lisible (« historique (Ballé 2017) ») mais ne peut plus être relancé.
+    @param job Job de la base.
+    @return True pour un job historique.
+    """
+    return job.kind == "train" and isinstance(job.config, dict) and "base" not in job.config
 
 
 class JobStore:
@@ -299,7 +310,7 @@ class JobStore:
 
     def submit(self, config: dict, kind: str = "train") -> int:
         """! @brief Insère un job en file d'attente.
-        @param config TrainConfig.to_dict() ou OptimConfig.to_job() ; clés name, author, in_ch, N, lmbda, steps obligatoires.
+        @param config FinetuneConfig.to_job() ou OptimConfig.to_job() ; clés name, author, in_ch, N, lmbda, steps obligatoires.
         @param kind Type du job, parmi JOB_KINDS.
         @return L'identifiant du job.
         @throws ValueError Type inconnu, clé absente ou mal typée, nom vide, steps < 1, config non sérialisable en JSON.
@@ -521,15 +532,19 @@ class JobStore:
     def requeue(self, job_id: int) -> None:
         """! @brief Remet en file un job en échec, annulé ou interrompu, sous le même id.
 
-        Un entraînement reprend alors de son checkpoint ; une optimisation repart de zéro.
+        Un fine-tuning reprend alors de son checkpoint ; une optimisation repart de zéro. Un ancien
+        entraînement Ballé 2017 (is_legacy()) n'est plus relançable.
         @param job_id Identifiant du job.
-        @throws ValueError Si le job est en attente, en cours ou terminé.
+        @throws ValueError Si le job est en attente, en cours, terminé, ou si c'est un ancien entraînement Ballé 2017.
         @throws KeyError Si le job est inconnu.
         """
         with self._write() as con:
             status = self._require(con, job_id)["status"]
             if status not in REQUEUE_FROM:
                 raise ValueError(f"le job {job_id} ne peut pas être relancé (statut {STATUS_LABELS[status]})")
+            if is_legacy(_row_to_job(con.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())):
+                raise ValueError(f"le job {job_id} est un ancien entraînement Ballé 2017 (historique) : il ne peut "
+                                 f"plus être relancé ; utilisez la branche aidge-train-V1, ou lancez un fine-tuning")
             con.execute(
                 "UPDATE jobs SET status = 'queued', queued_at = ?, error = NULL, started_at = NULL, "
                 "finished_at = NULL, heartbeat_at = NULL, worker = NULL, cancel_requested = 0 WHERE id = ?",

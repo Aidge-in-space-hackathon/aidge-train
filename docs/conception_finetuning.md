@@ -1,0 +1,202 @@
+# Conception du fine-tuning bmshj2018
+
+Document de référence de la refonte « fine-tuning ». **Il fait foi** pour l'implémentation : configuration, convention de λ, adaptation gris, boucle, checkpoints, données, validation et élagage. Il remplace `conception_entrainement.md` pour la partie modèle ; la file SQLite, le worker, les codes de retour et la reprise restent décrits par `conception_entrainement.md`, qui garde sa valeur pour eux. L'optimisation Aidge reste décrite par `conception_optimisation.md`, complété au § 11. Tout écart se signale dans le compte rendu au lieu de changer le contrat en silence.
+
+Statut : **validée le 13 décembre 2026** (décisions de l'utilisateur intégrées aux § 2, § 9, § 10 et § 14). Calendrier : vague 1 (P0) le 20 décembre, vague 2 (P1) le 24, vague 3 (P2) si le temps le permet ; rien de ce qui n'est pas prêt le 27 décembre n'entre dans les livrables du 31.
+
+Branche de travail `feature/finetune` ; le code d'avant la refonte est figé sur la branche `aidge-train-V1`.
+
+---
+
+## 1. Résultats du spike
+
+Scripts dans `scripts/spike_finetune/` (lancés depuis la racine du dépôt).
+
+| # | Question | Résultat |
+| :- | :- | :- |
+| 1 | λ par qualité | Confirmés par la doc du zoo CompressAI : q1 0,0018 ; q2 0,0035 ; q3 0,0067 ; q4 0,0130 ; q5 0,0250 ; q6 0,0483 ; q7 0,0932 ; q8 0,1800. Perte `λ · 255² · D + R`, D = MSE moyenne sur [0, 1], R = bpp estimé. lr 1e-4, aux lr 1e-3 (`examples/train.py`). N, M = (128, 192) pour q1 à q5, (192, 320) pour q6 à q8, déjà dans `codecs.bmshj2018.channels`. |
+| 2 | Adaptation gris au pas 0 (`gris.py`, kodim01 512×768) | Écart max sur y : 7,6e-6 (factorisé q3), 6,7e-6 (hyperprior q3) ; sur z : 4,8e-6 ; sur x̂ : 1,4e-6. Toutes les mesures sont sous 1e-5. Après arrondi, 0 symbole différent en factorisé, **1 sur 294 912** en hyperprior q3 (latent à ±0,5 près) : le test compare les sorties continues, jamais les trains binaires. PSNR gris de départ sur kodim01 : 24,9 dB (q1), 27,3 dB (q3). |
+| 3 | Débit GPU | **Non mesuré** : la carte de ce PC est une MX350 de 2 Go. Script prêt (`gpu.py`, poids aléatoires, mesure pas/s et pic mémoire, gris et RGB, batch 8 et 16, avec et sans AMP), commande au § 12. Vérifié sur CPU en 64×64. |
+| 4 | BPG | Pas de paquet Debian. libbpg 0.9.8 compilée dans `python:3.11-slim` (Debian trixie, gcc 14, CMake 3.31) avec deux correctifs : `#include <string.h>` et `<strings.h>` dans `bpgdec.c`/`bpgenc.c` (déclarations implicites refusées par gcc 14), et assembleur x265 désactivé (le module YASM de l'x265 embarqué ne passe plus avec CMake 3.31). Archive épinglée SHA-256 `c0788e23bdf1a7d36cb4424ccb2fae4c7789ac94949563c4ad0e2569d3bf0095`. Recette multi-étapes : `bpg.Dockerfile`. Aller-retour validé : couleur kodim01 q37 0,558 bpp / 29,06 dB ; gris (PNG mode L, **pas d'option** `-f 400`, qui n'existe pas) q37 0,548 bpp / 29,70 dB, flux monochrome (format de pixel 0 dans l'en-tête), décodé en PNG RGB à reconvertir en L. |
+| 5 | Chang'e 3 PCAM | Miroir CASDC : fichiers PDS3 `.IMG` (étiquette attachée) et aperçus PNG, URL relatives stables par fichier. Niveaux 2A/2B : **mosaïque de Bayer 16 bits non dématricée**, 2352×1728, petit-boutiste, en-tête de 4704 ou 9408 octets. Niveau 2C : couleur 8 bits dématricée, absent pour une partie des prises. **Aucune licence** : seulement une demande de citation (CAS, CNSA, centre GRAS). Le dépôt ne redistribue rien (catalogue = URL + SHA-256), mais l'usage reste à confirmer (§ 14). Real Chang'e Lunar Landscape Dataset : CC BY 4.0, 23,7 Go, compte IEEE DataPort requis, recherche académique seulement : import manuel uniquement. |
+| 6 | Mémoire (`memoire.py`) | Tableau au § 11.1. Image entière 2352×1728 en FP32, N = 128 : 496 Mio pour la seule sortie de conv1, environ 1 Gio de pic (conv1 + GDN1). Le tuilage est obligatoire ; en tuiles de 64, les activations INT8 tiennent en BRAM pour N ≤ 128. |
+
+Constat de code : `codecs/classical.py` utilise **déjà** OpenJPEG irréversible 9/7 avec `quality_mode="rates"` et des débits de 0,03 à 3 bpp. Rien à corriger ; la vague 1 ajoute seulement un test qui fige ces réglages.
+
+## 2. Décisions
+
+Décisions de la consigne (non rediscutées) : fine-tuning à la place du from scratch ; bases `bmshj2018-factorized` (voie carte) et `bmshj2018-hyperprior` (référence) ; une voie gris et une voie RGB ; débit le plus bas sous un plancher de qualité ; validation contre JPEG 2000, BPG, JPEG et le modèle de base ; élagage, récupération, PTQ mixte, QAT en P2.
+
+Décisions prises au spike, **validées le 13 décembre 2026** :
+
+1. **Pas de migration de schéma.** Un job de fine-tuning garde `kind = 'train'` ; il se reconnaît à la clé `base` de son `config_json`. Les anciens jobs (sans `base`) s'affichent « historique (Ballé 2017) », restent lisibles, et ne peuvent plus être relancés (`requeue` refusé avec un message). La référence « modèle de base » est une métrique `eval` au pas 0 portant `"reference": "base"`. `jobs.SCHEMA_VERSION` reste 2, donc pas de retour en arrière impossible en production.
+2. **`update(force=True)` n'a pas d'équivalent à stocker.** Nos tables de codage ne sont pas dans le checkpoint : `coding.LatentCoding.tables()` les calcule depuis le modèle (médianes = quantile central appris) et les met en cache sur l'objet (`model._ais_tables`). Le contrat devient : (a) l'optimiseur auxiliaire entraîne `quantiles` ; (b) le cache `_ais_tables` est supprimé avant toute évaluation à débit réel et avant chaque sauvegarde ; (c) avant d'écrire le checkpoint final, un aller-retour de bout en bout sur une image de validation : codage arithmétique réel de l'image (train binaire complet, en-tête compris), décodage de ce train binaire seul, puis comparaison des symboles décodés à `round(y - médiane)` (égalité exacte) et de l'image décodée à `g_s(ŷ)` (égalité exacte, même modèle, même device CPU). Un écart fait échouer le job (code 1). Le test de la boucle vérifie ce contrôle sur un modèle fine-tuné quelques pas, et vérifie qu'un modèle dont les quantiles sont faussés après coup est bien refusé.
+3. **Élagage sur le factorisé seulement**, pour tenir le 27 décembre. L'hyperprior reste la référence non élaguée. Le format `pruned` et le code d'élagage restent génériques (une fonction par axe, N puis M, et la liste des couches touchées par chaque axe décrite par l'architecture), pour que l'élagage des canaux M du latent arrive en vague 2 sans changer le format des checkpoints.
+4. **Nombre de canaux uniforme après élagage** : toutes les couches cachées passent à N', le latent à M', avec des indices gardés propres à chaque couche. L'architecture reste `FactorizedPrior2018(N', M', in_ch)`, donc Aidge, l'export C et le banc n'ont rien de nouveau à apprendre.
+5. **AMP désactivée par défaut**, à réactiver seulement si la mesure GPU (§ 12) montre un gain sans perte non finie.
+6. **PCAM : 2C d'abord.** Quand une prise existe au niveau 2C (couleur 8 bits dématricée), c'est elle qu'on utilise : telle quelle en RGB, en luminance BT.601 pour le gris. Sinon, et pour le gris seulement, le niveau 2B (à défaut 2A) est converti par superpixel 2×2 : chaque bloc de la mosaïque de Bayer donne un pixel (R, (G1+G2)/2, B), puis la luminance BT.601, soit 1176×864 sur 8 bits (la résolution des images descendues en gris par le rover). L'ordre exact de la mosaïque est lu dans l'étiquette ou vérifié sur un fichier en vague 1. La voie RGB n'utilise jamais 2A/2B. Le nom de chaque image convertie garde son niveau d'origine (`..._2C.png`, `..._2B.png`).
+
+## 3. `FinetuneConfig` (`aidge_in_space/training/config.py`)
+
+Même contrat de module que `TrainConfig` (sans torch : `dataclasses`, `yaml`, `pathlib`), même méthodes (`validate`, `from_dict`, `from_yaml`, `to_dict`, `to_yaml`, `to_cfg_dict`, propriété `mode`). `TrainConfig` et ses préréglages sont supprimés ; un ancien YAML (clé `N` sans `base`) est refusé par `ConfigError` avec un message qui pointe vers la branche `aidge-train-V1`.
+
+| Champ | Type, défaut | Règle |
+| :- | :- | :- |
+| `name`, `author` | `str`, `""` | comme aujourd'hui |
+| `base` | `"factorized"` | `factorized` ou `hyperprior` |
+| `quality` | `1` | 1 à 8 ; fixe `N, M = channels(quality)` sauf si `init_from` est un checkpoint élagué |
+| `mode` | `"gris"` | `gris` (in_ch 1) ou `rgb` (in_ch 3) |
+| `lmbda` | `None` | `None` = λ de la qualité (§ 4) ; sinon `0 < λ ≤ 1` (convention CompressAI) |
+| `init_from` | `""` | `""` = poids CompressAI de `(base, quality)` ; sinon chemin d'un checkpoint du dépôt (récupération après élagage, reprise d'une échelle) |
+| `split` | `""` | chemin d'un fichier `splits/<nom>.json` (§ 9) ; obligatoire pour un job |
+| `lr`, `aux_lr` | `1e-4`, `1e-3` | > 0 |
+| `steps` | `20_000` | ≥ 1 |
+| `batch_size`, `crop` | `8`, `256` | `crop` multiple de 64 |
+| `eval_every`, `log_every`, `save_every` | `1_000`, `100`, `1_000` | ≥ 1 |
+| `n_patches` | `8_000` | banque de patchs (inchangée) |
+| `grad_clip` | `1.0` | norme L2 (`clip_grad_norm_`, valeur de CompressAI) |
+| `lr_decay_at` | `0.8` | lr × 0,1 à ce fraction de `steps` |
+| `amp` | `False` | fp16 sur g_a, g_s, h_a, h_s seulement |
+| `seed` | `1234` | |
+
+Propriétés dérivées : `in_ch`, `N`, `M` (lus dans `init_from` s'il est élagué), `effective_lmbda`.
+
+## 4. Convention de λ et préréglages
+
+- Nouvelle convention, celle de CompressAI : `perte = λ · 255² · MSE + bpp`, images dans [0, 1], bpp = Σ −log2 p / (B·H·W), en sommant y et z pour l'hyperprior.
+- Ancienne convention (Ballé 2017, notebook) : `perte = λ · MSE + bpp`, sur les mêmes images. Les deux sont équivalentes avec `λ_2017 = λ_2018 · 65 025` : le λ = 2048 des configs 2017 vaut λ ≈ 0,0315, entre q4 et q5. L'interface n'affiche plus que la nouvelle convention, et la doc rappelle la conversion.
+- `PRESETS` (dans `training/config.py`) :
+
+| Préréglage | Jobs créés | Rôle |
+| :- | :- | :- |
+| `test_rapide` | 1 job, q1, 200 pas, batch 4, crop 128 | vérifier la chaîne en quelques minutes, CPU compris |
+| `echelle_debit_minimal` | 5 jobs dans une même série : q1 à λ ∈ {0,0018 ; 0,0009 ; 0,00045} (tous initialisés depuis q1), q2 (0,0035), q3 (0,0067) | 5 niveaux de débit, au-delà des 4 exigés par le BD-rate |
+| `recuperation` | 1 job, `init_from` = checkpoint élagué, 5 000 pas, lr 5e-5 | après élagage |
+
+## 5. Adaptation gris (`training/adapt.py`)
+
+`to_gray(model) -> model` (nouvelle copie, poids CompressAI RGB en entrée) :
+
+- première conv de g_a : `w_gris = w.sum(dim=1, keepdim=True)`, biais inchangé ;
+- dernière conv transposée de g_s : `w_gris = w.mean(dim=1, keepdim=True)` (axe des sorties d'une `ConvTranspose2d`), `b_gris = b.mean()` ;
+- `in_ch = 1`. h_a, h_s et les modèles d'entropie ne changent pas.
+
+Propriété garantie : pour une image grise x, `g_a_gris(x) = g_a_rgb(x répliquée)` et `g_s_gris(ŷ) = moyenne des canaux de g_s_rgb(ŷ)`. Les architectures `FactorizedPrior2018` et `ScaleHyperprior2018` prennent un argument `in_ch=3` (défaut inchangé, clés de CompressAI inchangées).
+
+Test obligatoire (`tests/test_finetune.py`, sans réseau : poids aléatoires perturbés, plus un test `slow` sur les vrais poids q1 s'ils sont présents) : écart max < 1e-5 sur y, z et x̂ au pas 0, factorisé et hyperprior.
+
+## 6. Boucle (`training/loop.py`, réécrite)
+
+1. **Modèle** : `init_from` vide = architecture `(base, N, M)` + poids CompressAI (`codecs.bmshj2018` les télécharge une fois, empreinte vérifiée), puis `to_gray` si `mode == "gris"`. Sinon chargement du checkpoint du dépôt (architecture et `in_ch` lus dans son `cfg` et son `pruned`).
+2. **Optimiseurs** : Adam(`lr`) sur tous les paramètres sauf `*.quantiles` ; Adam(`aux_lr`) sur les `quantiles`. Perte auxiliaire de CompressAI : `Σ |logits(quantiles) − [−t, 0, t]|`, `t = log(2/1e-9 − 1)`.
+3. **Pas** : bruit uniforme U(−0,5 ; 0,5) sur y (et z), perte RD (§ 4), `clip_grad_norm_(grad_clip)`, pas principal, puis pas auxiliaire. Avec `amp` : `autocast` fp16 et `GradScaler` sur les transformées, vraisemblances et perte en fp32.
+4. **Évaluation** : arrondi autour des médianes, bpp estimé (et débit réel au dernier pas), PSNR et MS-SSIM sur les images `val` du split. **Pas 0 avant toute mise à jour** : métrique `eval` avec `"reference": "base"`, affichée en ligne horizontale dans Suivre.
+5. **Fin** : purge de `_ais_tables`, contrôle d'aller-retour (§ 2, décision 2), sauvegarde. Arrêt propre, reprise, `should_stop`, `on_metrics` et codes de retour : inchangés (`conception_entrainement.md` § 2.3.1 et § 2.4).
+6. Le worker journalise `torch.cuda.max_memory_allocated()` à chaque ligne d'entraînement.
+
+**Écarts acceptés en vague 1** (à reprendre dans le compte rendu de chaque vague) :
+
+- La validation est plafonnée à 24 images (`MAX_VAL_IMAGES`) pour garder l'évaluation courte sur processeur.
+- Le contrôle de bout en bout (§ 2, décision 2 c) porte sur la première image de validation recadrée à 512 px (`ROUNDTRIP_MAX_SIDE`). Le décodage se fait avec un modèle reconstruit depuis le `state_dict`, et non avec l'instance entraînée, pour vérifier ce qui est réellement sauvegardé.
+- `to_job()` écrit le λ effectif dans la colonne `lmbda` (celui de la qualité si `lmbda` est vide), et non `None`.
+
+## 7. Checkpoints et banc
+
+- Nom : `bmshj2018-{base}_c{in_ch}_N{N}_M{M}_q{quality}_lambda{λ:g}_ft{job_id}.pt` dans `config.CKPT_DIR` (en mode `--config` sans job : suffixe `_ft` seul). Écriture atomique inchangée.
+- Clés : `state_dict`, `cfg` (`to_cfg_dict()`), `history`, `step`, `optimizer`, `aux_optimizer`, `run` (inchangé), plus `parent` = `{"kind": "compressai" | "checkpoint", "ref": nom du fichier de poids ou du checkpoint, "quality": q}` et `pruned` = `None` ou `{"N": N', "M": M', "kept": {nom de couche: [indices]}, "from": nom du checkpoint}`. Tout reste lisible avec `weights_only=True`. Le checkpoint **final** porte aussi `roundtrip` = `{"ok": True, "bpp": débit réel, "symbols": nombre de symboles}`, écrit seulement après un contrôle de bout en bout réussi ; les checkpoints périodiques ne l'ont pas. Le banc ne découvre que les checkpoints qui l'ont (`bmshj2018.is_verified`), lus en `mmap` et mis en cache par date et taille de fichier.
+- `codecs/bmshj2018.py` découvre `bmshj2018-*_ft*.pt` : une série par (base, in_ch, N, M, nom du run), un niveau par λ, trié par débit croissant. Les séries gris n'apparaissent qu'en mode gris (plus de réplication sur 3 canaux pour elles). Les poids pré-entraînés restent proposés comme aujourd'hui.
+- `codecs/balle2017.py` reste en lecture seule pour les anciens checkpoints.
+- `ui_training.job_onnx_file` : l'export ONNX suit (g_a gelé, `in_ch` lu dans le checkpoint). Le correctif de la branche `feature-----téléchargement-en-ONNX` (fichier écrit sous `CKPT_DIR/onnx/`, servi par Gradio) est repris en vague 1.
+
+## 8. Jobs, worker, interface
+
+- `train.py` garde sa CLI (`--config`, `--job-id`, `--watch-stdin`, `--out`, `--device`) et ses codes de retour ; il ne lit plus que `FinetuneConfig`.
+- Onglet 1 « Fine-tuner » : base, qualité, mode, préréglage, split, λ (avec la conversion affichée), pas ; « Ajouter des images » inchangé. Onglet 2 « Suivre » : courbes avec la ligne « modèle de base », historique 2017 en lecture seule.
+- `ui_training.py` reste fait de fonctions pures testées et d'adaptateurs Gradio minces.
+
+## 9. Données lunaires et splits
+
+- `dataset_catalog.CATALOG` : Curiosity et l'analogue DFKI existent. Ajout en vague 1 de `change3-pcam` (téléchargement à la demande, rien dans le dépôt ; l'entrée du catalogue et l'interface affichent la source, la citation demandée par le CNSA et le NAOC, et l'absence de licence explicite) : un sous-ensemble fixe de fichiers 2B (gris) et 2C (couleur) du miroir CASDC, chaque fichier épinglé par URL et SHA-256, choisi pour couvrir plusieurs stations du rover. Conversion à l'import : lecture de l'étiquette PDS3 attachée (pointeur `^IMAGE`, `LINES`, `LINE_SAMPLES`, `SAMPLE_BITS`) plutôt que des tailles d'en-tête codées en dur ; superpixel 2×2 pour le gris (décision 6) ; `training.imaging.to_8bit` pour le 16 bits.
+- **`change3-pcam`, sous-ensemble retenu** (96 prises, 1,12 Go, `dataset_catalog.PCAM_FILES`, import par `pcam.py`) : les « stations » sont les séquences d'observation du rover Yutu, quatre sites distincts (position du rover différente dans l'étiquette), rangés en `data/train/change3-pcam/station-NNNN/<prise>_2C.png` ou `_2B.png`.
+  - station-0005 (21 déc. 2013) : 12 prises 2B, gris 1176 x 864 (aucun 2C n'existe pour cette séquence) ;
+  - station-0006 (24 déc. 2013) : 28 prises 2C ; station-0007 (12 janv. 2014) : 28 prises 2C ; station-0008 (13 janv. 2014) : 28 prises 2C.
+  - Règle : parmi les prises caméra gauche et droite pleine résolution (« C ») de la séquence, 28 prises réparties régulièrement sur les 112 2C ; pas de prises sous-échantillonnées « Q » ; 2C avant 2B avant 2A pour une même prise ; une station entière va dans un seul ensemble des splits (suggestion : 0008 en test).
+  - Ordre de Bayer établi par corrélation avec le 2C : RGGB (R en haut à gauche), absent de l'étiquette.
+  - **station-0005 exclue des splits** (relecture de fin de vague 1) : un 2B est une mosaïque linéaire brute, sans courbe tonale ; converti, il sort sombre (moyenne 29,6/255 contre 78 à 87 pour les 2C) et ne ressemble ni à la validation ni au test. Elle reste au catalogue ; une conversion 2B avec courbe tonale (échelle fixe 10 bits puis gamma) est une piste de vague 2.
+  - Splits versionnés : `lunaire-gris-v1` et `lunaire-rgb-v1`, tous deux station-0006 en train, 0007 en val, 0008 en test.
+- Real Chang'e Lunar Landscape Dataset : import manuel par « Ajouter des images », jamais de téléchargement automatique.
+- **Splits** : `splits/<nom>.json`, versionné, sans aucune image :
+
+```json
+{"name": "lunaire-v1", "mode": "gris",
+ "train": ["change3-pcam/station-01", "dfki-lunar/seq-a"],
+ "val":   ["change3-pcam/station-02"],
+ "test":  ["change3-pcam/station-05", "curiosity/sol-0100"]}
+```
+
+  Chemins relatifs à `data/train/`. Un dossier source n'apparaît que dans un seul ensemble ; au moins un site entier est réservé au test ; `validate_split()` le vérifie et refuse aussi un dossier absent. Kodak reste un second jeu de test.
+
+**Écarts acceptés en vague 1** : `validate_split()` exige en plus que les ensembles `train` et `val` ne soient pas vides, et refuse les dossiers imbriqués entre ensembles (un dossier ne peut pas être le parent ou l'enfant d'un dossier d'un autre ensemble).
+- Gris : luminance BT.601 (`Image.convert("L")`, déjà utilisée par `images.load_image`). RGB : une image dont les trois canaux sont égaux est écartée avec un avertissement, jamais comptée comme couleur.
+
+## 10. Validation (onglet 4 « Valider »)
+
+- Codecs : JPEG, JPEG 2000 (inchangé, § 1), **BPG** (nouveau `codecs/bpg.py` : `bpgenc -q QP -m 9` sur un PNG temporaire, `bpgdec`, QP de 22 à 51 ; `available()` faux si `bpgenc` est absent du PATH, le codec n'est alors pas proposé), le modèle pré-entraîné de base, chaque modèle fine-tuné, élagué ou quantifié.
+- Docker : l'étape de compilation de `bpg.Dockerfile` est ajoutée au `Dockerfile` (étape multi-étapes, seuls `bpgenc` et `bpgdec` sont copiés dans l'image finale).
+- Mesures : débit réel du train binaire, taux de compression (8 ou 24 / bpp), PSNR, MS-SSIM, temps d'encodage sur 1 thread. BD-rate contre JPEG 2000 et contre le modèle de base (4 niveaux au moins, courbes monotones, sinon refus motivé comme aujourd'hui).
+- Préréglage « Preuve de compression » : test lunaire du split + Kodak, tous les codecs, courbes débit/PSNR et débit/MS-SSIM, tableau de BD-rate, export CSV.
+- Vue « débit minimal » : pour chaque série, le plus bas débit mesuré qui respecte `quality_floor` (métrique `psnr` ou `ms_ssim`, seuil réglable ; **défaut PSNR 28 dB sur le test lunaire**, validé, réglable dans l'interface et la config ; MS-SSIM et BD-rate restent affichés dans les courbes et les tableaux), puis le PSNR de JPEG 2000 au même débit (interpolation sur sa courbe). Repère : sur kodim01 en gris, le modèle q1 de base donne 24,9 dB, sous ce plancher ; les images lunaires, plus lisses, devraient faire mieux.
+
+## 11. Optimisation (onglet 5)
+
+### 11.1 Budget mémoire
+
+Paramètres `ddr_budget_mb` (256 par défaut, sur les 512 Mo de DDR3 partagés de la PYNQ-Z2) et `bram_kib` (615). Calcul analytique du spike (exécution couche par couche, pic = entrée + sortie de la couche la plus lourde, activations FP32, M = 192) :
+
+| Variante | Poids FP32 | Poids INT8 (conv) + GDN FP32 | Pic tuile 64 | Pic tuile 128 | Pic tuile 256 | Pic image entière |
+| :- | -: | -: | -: | -: | -: | -: |
+| factorisé gris N128 | 5,7 Mio | 1,6 Mio | 1,0 Mio | 4 Mio | 16 Mio | 992 Mio |
+| factorisé gris N96 | 3,6 Mio | 1,0 Mio | 0,75 Mio | 3 Mio | 12 Mio | 744 Mio |
+| factorisé gris N64 | 2,0 Mio | 0,54 Mio | 0,5 Mio | 2 Mio | 8 Mio | 496 Mio |
+| hyperprior gris N128 | 13,6 Mio | 3,5 Mio | 1,0 Mio | 4 Mio | 16 Mio | 992 Mio |
+
+Le RGB ne change que la première couche (+25 Kio de poids au plus). En INT8, les activations d'une tuile 64 tiennent en BRAM pour toutes les variantes (256 Kio en N128) ; l'image entière dépasse le budget DDR de 256 Mio même en N64 FP32. `optim/memory.py` et `optim/tiling.py` rapportent ces valeurs pour chaque variante, avec un drapeau de dépassement par budget, à côté de la mesure Aidge existante.
+
+### 11.2 Élagage structuré (recette `elagage`, factorisé seulement)
+
+- **Canaux N** : norme L1 des filtres de chaque conv (et de chaque conv transposée de g_s). Garder les N' meilleurs indices `K` d'une couche impose : sorties `K` de la conv, `β[K]` et `γ[K][:, K]` de la GDN qui suit, entrées `K` de la couche suivante. Même règle dans g_s.
+- **Canaux M** : débit de chaque canal du latent mesuré sur le split `val` (bits réels par canal, avec les tables du modèle). On retire d'abord les canaux qui coûtent presque 0 bit et dont le retrait (latent mis à sa médiane) change le moins le PSNR. Le retrait touche la dernière conv de g_a, la première de g_s et les paramètres de l'entropy bottleneck du canal.
+- Cibles N' ∈ {96, 64}. Chaque élagage écrit un checkpoint `pruned`, puis crée un job de récupération (préréglage `recuperation`).
+- Test : un modèle élagué sans aucun canal retiré redonne exactement le modèle d'origine ; un modèle élagué se charge, s'exporte en ONNX et passe dans le banc.
+
+### 11.3 Quantification
+
+Recette `mixte` existante (conv INT8, GDN float, contrôle d'export bloquant à 99 %) sur les modèles fine-tunés et élagués. QAT en P2 seulement : fake-quant INT8 par canal sur les conv, GDN en float, puis retour par la PTQ Aidge et le même contrôle d'export.
+
+## 12. GPU du homelab
+
+Le worker (`docker-compose.prod.gpu.yml`) reste le seul processus qui réserve la RTX 2060 SUPER. Batch par défaut 8 tuiles 256×256, à confirmer par la mesure. Commande à lancer sur la VM, **worker au repos** (aucun job en cours). Le script est épinglé sur un commit relu, jamais sur une branche : un push ne peut pas changer ce qui s'exécute dans le conteneur de production.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Aidge-in-space-hackathon/aidge-train/16f9ba352c19bf048766ad578c0776579120c6dc/scripts/spike_finetune/gpu.py \
+  | docker exec -i "$(docker ps -qf label=com.docker.compose.project=aidge-train-prod -f label=com.docker.compose.service=worker)" python -
+```
+
+Le tableau produit (pas/s, images/s, pic mémoire, perte finie, pour factorisé et hyperprior, gris et RGB, batch 8 et 16, AMP ou non) fixe `batch_size`, `amp` et l'estimation mémoire du worker.
+
+## 13. Répartition
+
+| Vague | ml-architecte | dev-plateforme | evaluateur |
+| :- | :- | :- | :- |
+| 1 (P0) | `FinetuneConfig`, `adapt.py`, boucle, checkpoints, découverte par `bmshj2018.py` | onglet Fine-tuner, Suivre, splits, catalogue PCAM, Docker BPG | `codecs/bpg.py`, test JPEG 2000, preset « Preuve de compression » |
+| 2 (P1) | RGB, hyperprior, échelle, élagage N et M | préréglages, tableau mémoire de l'onglet 5 | vue débit minimal |
+| 3 (P2) | QAT | régénération de `main.c` LoCod | comparaison finale |
+
+Fin de chaque vague : `testeur` (suite complète, `ruff`), `redacteur` (docstrings, `CLAUDE.md`, docs), `relecteur` (rapport de risques), PR vers `dev`.
+
+## 14. Décisions de l'utilisateur (13 décembre 2026)
+
+1. Plancher : PSNR 28 dB sur le test lunaire par défaut, réglable ; MS-SSIM et BD-rate affichés partout.
+2. PCAM au catalogue, téléchargement à la demande, source et absence de licence explicite mentionnées ; 2C en priorité, 2A/2B convertis en gris sinon (décision 6).
+3. Pas de migration SQLite (décision 1) ; contrôle de bout en bout du train binaire avant le checkpoint (décision 2) ; élagage du factorisé seulement, structure prête pour M en vague 2 (décision 3).
+4. Mesure GPU : lancée par l'utilisateur sur le homelab (§ 12), résultat à reporter ici.

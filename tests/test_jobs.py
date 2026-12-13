@@ -12,7 +12,7 @@ import pytest
 
 from aidge_in_space import config, jobs, worker
 from aidge_in_space.jobs import JobStore
-from aidge_in_space.training import TrainConfig
+from aidge_in_space.training import FinetuneConfig
 
 
 @pytest.fixture(autouse=True)
@@ -30,17 +30,18 @@ def store(tmp_path):
 
 
 def cfg(name="essai", **kw):
-    return TrainConfig(name=name, author="Alice", **kw).to_dict()
+    return FinetuneConfig(name=name, author="Alice", **kw).to_job()
 
 
 # --- JobStore -------------------------------------------------------------------------------
 
 def test_soumission(store):
-    jid = store.submit(cfg(lmbda=512, steps=100))
+    jid = store.submit(cfg(lmbda=0.0067, steps=100))
     job = store.get(jid)
     assert job.status == "queued" and job.name == "essai" and job.author == "Alice"
-    assert job.lmbda == 512 and job.steps == 100 and job.N == 128 and job.in_ch == 1
-    assert job.config["lmbda"] == 512 and job.attempts == 0 and job.last_step == 0
+    assert job.lmbda == 0.0067 and job.steps == 100 and job.N == 128 and job.in_ch == 1
+    assert job.config["lmbda"] == 0.0067 and job.attempts == 0 and job.last_step == 0
+    assert job.config["base"] == "factorized" and not jobs.is_legacy(job)
     assert job.worker is None and job.started_at is None and job.cancel_requested is False
     assert [j.id for j in store.list_jobs()] == [jid]
     assert store.job_dir(jid) == store.path.parent / str(jid)
@@ -81,6 +82,8 @@ def test_ids_ne_reprennent_pas_un_ancien_checkpoint(tmp_path, ckpt_vide):
     (ckpt_vide / "bls2017_c1_N16_lambda512_run7.pt").write_bytes(b"x")
     s = JobStore(tmp_path / "neuve" / "runs.sqlite")
     assert s.submit(cfg()) == 13
+    (ckpt_vide / "bmshj2018-factorized_c1_N128_M192_q1_lambda0.0018_ft20.pt").write_bytes(b"x")
+    assert JobStore(tmp_path / "neuve2" / "runs.sqlite").submit(cfg()) == 21
 
 
 def test_base_d_une_version_future_refusee(tmp_path):
@@ -416,25 +419,40 @@ def test_tail(tmp_path):
     assert out == ["ligne 97", "ligne 98", "ligne 99"]
 
 
-def test_integration_worker_et_vrai_entrainement(tmp_path, store):
+def test_integration_worker_et_vrai_entrainement(tmp_path, store, monkeypatch):
     """Bout en bout minuscule : worker --once -> sous-processus train -> checkpoint et métriques."""
+    import json
     import numpy as np
+    import torch
     from PIL import Image
+    from aidge_in_space.training import adapt
     train_dir = tmp_path / "imgs"
-    train_dir.mkdir()
     rng = np.random.default_rng(0)
-    for i in range(2):
-        Image.fromarray(rng.integers(0, 256, (96, 96), dtype=np.uint8)).save(train_dir / f"i{i}.png")
+    for i, part in enumerate(("a", "a", "b", "c")):
+        (train_dir / part).mkdir(parents=True, exist_ok=True)
+        Image.fromarray(rng.integers(0, 256, (96, 96), dtype=np.uint8)).save(train_dir / part / f"i{i}.png")
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps({"name": "e2e", "mode": "gris", "train": ["a"], "val": ["b"], "test": ["c"]}),
+                     encoding="utf-8")
+    init = tmp_path / "init.pt"                          # petit checkpoint init_from : aucun réseau
+    cfg_init = FinetuneConfig(mode="rgb").to_cfg_dict()
+    cfg_init.update(N=16, M=24)
+    torch.save({"state_dict": adapt.build_model("factorized", 16, 24).state_dict(), "cfg": cfg_init,
+                "pruned": {"N": 16, "M": 24, "kept": {}, "from": "t"}}, init)
+    monkeypatch.setenv("AIDGE_TEST_TRAIN_DIR", str(train_dir))
     out = tmp_path / "out"
-    c = TrainConfig(name="e2e", author="T", train_dir=str(train_dir), eval_dir=str(train_dir), N=16, crop=64,
-                    batch_size=2, n_patches=4, steps=6, log_every=2, eval_every=6, save_every=3,
-                    n_eval_images=1).to_dict()
+    c = FinetuneConfig(name="e2e", author="T", split=str(split), init_from=str(init), crop=64, batch_size=2,
+                       n_patches=4, steps=6, log_every=2, eval_every=6, save_every=3).to_job()
     jid = store.submit(c)
-    cmd = [sys.executable, "-m", "aidge_in_space.train", "--out", str(out), "--device", "cpu"]
+    boot = ("import os, sys, pathlib; from aidge_in_space import config; "
+            "config.TRAIN_DIR = pathlib.Path(os.environ['AIDGE_TEST_TRAIN_DIR']); "
+            "from aidge_in_space import train; sys.exit(train.main(sys.argv[1:]))")
+    cmd = [sys.executable, "-c", boot, "--out", str(out), "--device", "cpu"]
     worker.run_worker(store, poll=0.2, once=True, cmd=cmd, stop_event=threading.Event(), name="e2e")
     job = store.get(jid)
     assert job.status == "done", job.error
-    assert job.last_step == 6 and job.ckpt_path and (out / f"bls2017_c1_N16_lambda2048_run{jid}.pt").exists()
+    name = f"bmshj2018-factorized_c1_N16_M24_q1_lambda0.0018_ft{jid}.pt"
+    assert job.last_step == 6 and job.ckpt_path and (out / name).exists()
     assert (store.job_dir(jid) / "train.log").stat().st_size > 0
     assert {m["kind"] for m in store.metrics(jid)} == {"train", "eval"}
 
