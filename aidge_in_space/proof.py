@@ -12,7 +12,7 @@ import pandas as pd
 
 from . import bench
 from .codecs import all_codecs
-from .metrics import bd_rate
+from .metrics import MS_SSIM_MIN_SIDE, bd_rate
 
 ## Plancher de qualité par défaut (PSNR, dB) : en dessous, l'image n'est plus jugée exploitable.
 QUALITY_FLOOR_DB = 28.0
@@ -175,6 +175,165 @@ def proof_table(agg, floor=QUALITY_FLOOR_DB):
                         row[col] = _cell(*bd_or_reason(by_codec.get(ref_key), g, metric))
             rows.append(row)
     return pd.DataFrame(rows)
+
+
+## Métriques du plancher : colonne de bench.aggregate() -> (libellé, unité, seuil par défaut).
+## MS-SSIM est stockée en linéaire [0, 1] dans les CSV (colonne @c ms_ssim) ; le plancher se règle sur
+## sa version en dB (@c ms_ssim_db = -10 log10(1 - MS-SSIM)), 15 dB valant MS-SSIM = 0,968.
+FLOOR_METRICS = {"psnr": ("PSNR", "dB", QUALITY_FLOOR_DB), "ms_ssim_db": ("MS-SSIM", "dB", 15.0)}
+## Références classiques du gain de débit : clé de codec -> nom affiché.
+GAIN_REFERENCES = {CLASSIC_REFERENCE: "JPEG 2000", "bpg": "BPG"}
+## Aide affichée sous le tableau « débit minimal ».
+MINIMAL_HELP = (
+    "**Débit minimal** : parmi les niveaux réellement mesurés, le plus bas débit (bpp) dont la qualité atteint "
+    "le plancher. « jamais atteint » : aucun niveau ne passe. **Taux** : 8 (gris) ou 24 (RGB) bits bruts par "
+    "pixel divisés par le débit. **MS-SSIM** se règle en décibels, -10 log10(1 - MS-SSIM) : 15 dB équivaut à "
+    "MS-SSIM = 0,968 ; les CSV stockent la valeur linéaire entre 0 et 1. Les colonnes JPEG 2000 et BPG se "
+    "lisent sur la courbe de ce codec, interpolée en log du débit, **sans extrapolation** : « hors plage » "
+    "veut dire que le débit ou le plancher sort des points mesurés. **Gain** : économie de débit de la série "
+    "face au débit dont la référence a besoin pour le même plancher (positif = moins de bits).")
+
+
+def _points(curve, metric):
+    """! @brief Points finis d'une courbe, triés par débit croissant (colonnes @c bpp et @p metric)."""
+    if curve is None or len(curve) == 0 or metric not in curve:
+        return np.empty(0), np.empty(0)
+    g = curve[np.isfinite(curve["bpp"]) & np.isfinite(curve[metric]) & (curve["bpp"] > 0)].sort_values("bpp")
+    return g["bpp"].to_numpy(dtype=float), g[metric].to_numpy(dtype=float)
+
+
+def min_rate_at_floor(curve, metric, floor):
+    """! @brief Plus bas débit mesuré dont la qualité atteint le plancher.
+
+    @param curve   Points d'une courbe (colonnes @c bpp et @p metric) ; les NaN sont ignorés.
+    @param metric  @c psnr ou @c ms_ssim_db.
+    @param floor   Seuil de qualité (dB).
+    @return Couple (débit, qualité à ce débit), (NaN, NaN) si aucun niveau ne passe.
+    """
+    bpp, q = _points(curve, metric)
+    ok = q >= floor
+    if not ok.any():
+        return float("nan"), float("nan")
+    i = int(np.argmax(ok))                      # bpp trié : premier niveau qui passe = plus bas débit
+    return float(bpp[i]), float(q[i])
+
+
+def quality_at_rate(curve, metric, rate):
+    """! @brief Qualité d'une courbe à un débit donné, interpolée linéairement en log du débit.
+
+    @param curve   Points de la courbe.
+    @param metric  @c psnr ou @c ms_ssim_db.
+    @param rate    Débit voulu (bpp).
+    @return Couple (qualité ou None, raison ou chaîne vide) ; None et « hors plage » sans extrapolation.
+    """
+    bpp, q = _points(curve, metric)
+    if len(bpp) == 0:
+        return None, "courbe absente"
+    if len(bpp) == 1:
+        return (float(q[0]), "") if math.isclose(bpp[0], rate, rel_tol=1e-9) else (None, "un seul niveau")
+    if not (bpp[0] <= rate <= bpp[-1]):
+        return None, "hors plage"
+    return float(np.interp(math.log(rate), np.log(bpp), q)), ""
+
+
+def rate_at_quality(curve, metric, floor):
+    """! @brief Débit dont une courbe a besoin pour atteindre le plancher, interpolé en log du débit.
+
+    Sur une courbe non monotone, c'est le premier franchissement du plancher en débit croissant.
+    @param curve   Points de la courbe.
+    @param metric  @c psnr ou @c ms_ssim_db.
+    @param floor   Seuil de qualité (dB).
+    @return Couple (débit ou None, raison ou chaîne vide) : « hors plage » si le plancher est déjà atteint
+            au plus bas niveau mesuré ou jamais atteint, sans extrapolation.
+    """
+    bpp, q = _points(curve, metric)
+    if len(bpp) == 0:
+        return None, "courbe absente"
+    if len(bpp) == 1:
+        return (float(bpp[0]), "") if q[0] == floor else (None, "un seul niveau")
+    if q[0] >= floor:
+        return None, "hors plage"
+    for i in range(1, len(bpp)):
+        if q[i] >= floor:
+            t = (floor - q[i - 1]) / (q[i] - q[i - 1])
+            return float(math.exp(math.log(bpp[i - 1]) + t * (math.log(bpp[i]) - math.log(bpp[i - 1])))), ""
+    return None, "hors plage"
+
+
+def _fmt(value, reason, spec):
+    """! @brief Cellule : le nombre formaté, ou la raison (« - » si aucune)."""
+    return format(value, spec) if value is not None else (reason or "-")
+
+
+def minimal_rate_table(agg, metric="psnr", floor=None):
+    """! @brief Vue « débit minimal » : plus bas débit mesuré au plancher, par série et par jeu.
+
+    Marche sur une campagne de banc rechargée depuis un CSV comme sur la preuve.
+    @param agg     Points agrégés (bench.aggregate()), une ou plusieurs campagnes.
+    @param metric  @c psnr ou @c ms_ssim_db (MS-SSIM en dB).
+    @param floor   Seuil de qualité en dB (défaut de la métrique si None).
+    @return Couple (DataFrame, phrase de verdict en Markdown). Une ligne par série, triée par débit
+            croissant dans chaque jeu (séries qui n'atteignent jamais le plancher en dernier), la gagnante
+            marquée ; table vide et phrase d'explication si @p agg est vide.
+    @throws ValueError si @p metric est inconnue.
+    """
+    if metric not in FLOOR_METRICS:
+        raise ValueError(f"métrique inconnue : {metric}")
+    name, unit, default = FLOOR_METRICS[metric]
+    floor = default if floor is None or not np.isfinite(floor) else float(floor)
+    if agg is None or agg.empty:
+        return pd.DataFrame(), "Aucune mesure : lancez une campagne ou rechargez-en une."
+    if metric not in agg or not np.isfinite(agg[metric]).any():
+        return pd.DataFrame(), (f"Aucune valeur de {name} dans ces mesures (MS-SSIM demande des images d'au moins "
+                                f"{MS_SSIM_MIN_SIDE} pixels de côté).")
+    rows, verdicts = [], []
+    for campagne, camp in agg.groupby("campagne", sort=False):
+        by_codec = {k: g for k, g in camp.groupby("codec", sort=False)}
+        recs = []
+        for codec, g in by_codec.items():
+            rate, qual = min_rate_at_floor(g, metric, floor)
+            mode = g["mode"].iloc[0]
+            rec = {"codec": codec, "label": g["codec_label"].iloc[0], "rate": rate, "mode": mode, "gains": {}}
+            row = {"jeu": campagne, "série": rec["label"],
+                   "débit minimal (bpp)": round(rate, 4) if rate == rate else "jamais atteint",
+                   "taux": round(compression_ratio(mode, rate), 1) if rate == rate else "-",
+                   f"{name} atteint ({unit})": round(qual, 2) if qual == qual else "-"}
+            for ref_key, ref_name in GAIN_REFERENCES.items():
+                ref = by_codec.get(ref_key)
+                if ref is None:
+                    continue
+                if ref_key == codec:
+                    row.update({f"{ref_name} au même débit ({unit})": "-", f"débit {ref_name} au plancher (bpp)": "-",
+                                f"gain vs {ref_name}": "-"})
+                    continue
+                q_ref, why_q = quality_at_rate(ref, metric, rate) if rate == rate else (None, "jamais atteint")
+                r_ref, why_r = rate_at_quality(ref, metric, floor)
+                gain = (1 - rate / r_ref) * 100 if rate == rate and r_ref else None
+                rec["gains"][ref_name] = gain
+                row.update({f"{ref_name} au même débit ({unit})": _fmt(q_ref, why_q, ".2f"),
+                            f"débit {ref_name} au plancher (bpp)": _fmt(r_ref, why_r, ".4f"),
+                            f"gain vs {ref_name}": _fmt(gain, "jamais atteint" if rate != rate else why_r, "+.1f")
+                            + (" %" if gain is not None else "")})
+            recs.append((rec, row))
+        recs.sort(key=lambda p: (p[0]["rate"] != p[0]["rate"], p[0]["rate"]))
+        if recs and recs[0][0]["rate"] == recs[0][0]["rate"]:
+            win = recs[0][0]
+            recs[0][1]["série"] = "★ " + win["label"]
+            verdicts.append(_verdict(campagne, win, name, floor, unit))
+        else:
+            verdicts.append(f"**{campagne}** : aucune série n'atteint {floor:g} {unit} de {name}.")
+        rows += [r for _, r in recs]
+    df = pd.DataFrame(rows).fillna("-")
+    return df, "\n\n".join(verdicts)
+
+
+def _verdict(jeu, win, name, floor, unit):
+    """! @brief Phrase de verdict en clair pour la série gagnante d'un jeu."""
+    text = (f"**{jeu}** : à {floor:g} {unit} de {name}, **{win['label']}** est la plus économe, "
+            f"{win['rate']:.3f} bpp (compression x{compression_ratio(win['mode'], win['rate']):.1f})")
+    parts = [f"{abs(g):.0f} % de {'moins' if g > 0 else 'plus'} que {n}" for n, g in win["gains"].items()
+             if g is not None]
+    return text + (" : " + ", ".join(parts) + "." if parts else ".")
 
 
 def estimate(datasets_map, dataset_names, codec_keys, points=PROOF_POINTS, max_images=PROOF_MAX_IMAGES):

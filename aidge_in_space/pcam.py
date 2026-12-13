@@ -23,6 +23,11 @@ LABEL_MAX_BYTES = 65536
 LEVEL_PRIORITY = ("2C", "2B", "2A")
 ## Pondération BT.601 de la luminance (la même que Image.convert("L")).
 LUMA_601 = (0.299, 0.587, 0.114)
+## SAMPLE_TYPE gérés (petit boutisme ; UNSIGNED_INTEGER sans précision n'est lu qu'en 8 bits, voir parse_label).
+SAMPLE_TYPES = ("LSB_UNSIGNED_INTEGER", "UNSIGNED_INTEGER")
+## Rangements des bandes gérés pour une image couleur : les trois valeurs d'un pixel se suivent. Les 2C de PCAM
+## déclarent SAMPLE_INTERLEAVED (terme PDS3, vérifié sur le miroir CASDC) ; PIXEL_INTERLEAVED est accepté comme synonyme.
+BAND_STORAGE = ("SAMPLE_INTERLEAVED", "PIXEL_INTERLEAVED")
 ## Prise : identifiant sans le niveau, par exemple « PCAML-C-001_SCI_N_20131224185403_0006 ».
 _SHOT = re.compile(r"^(?P<shot>.+?)_A_(?P<level>2[ABC])$")
 
@@ -53,10 +58,19 @@ def parse_label(head):
                "sample_type": inner["SAMPLE_TYPE"], "level": flat.get("PRODUCT_LEVEL", "")}
     except (KeyError, ValueError) as e:
         raise ValueError(f"Étiquette PDS3 incomplète : {e}") from None
-    if out["sample_bits"] not in (8, 16) or out["bands"] not in (1, 3):
-        raise ValueError(f"Format non géré : {out['bands']} bande(s) de {out['sample_bits']} bits.")
-    if out["sample_type"] not in ("LSB_UNSIGNED_INTEGER", "MSB_UNSIGNED_INTEGER", "UNSIGNED_INTEGER"):
-        raise ValueError(f"Type d'échantillon non géré : {out['sample_type']}.")
+    storage = inner.get("BAND_STORAGE_TYPE", flat.get("BAND_STORAGE_TYPE", "")).strip('"')
+    if out["sample_bits"] not in (8, 16):
+        raise ValueError(f"Format PDS3 non géré : {out['sample_bits']} bits par échantillon (8 ou 16 attendus).")
+    if out["bands"] not in (1, 3):
+        raise ValueError(f"Format PDS3 non géré : {out['bands']} bandes (1 ou 3 attendues).")
+    if out["sample_type"] not in SAMPLE_TYPES:
+        raise ValueError(f"Format PDS3 non géré : SAMPLE_TYPE {out['sample_type']} (gérés : "
+                         f"{', '.join(SAMPLE_TYPES)}). Un type MSB donnerait une image fausse.")
+    if out["bands"] > 1 and storage and storage not in BAND_STORAGE:
+        raise ValueError(f"Format PDS3 non géré : BAND_STORAGE_TYPE {storage} (gérés : {', '.join(BAND_STORAGE)}, "
+                         "les bandes non entrelacées donneraient une image fausse).")
+    if out["sample_type"] == "UNSIGNED_INTEGER" and out["sample_bits"] == 16:
+        raise ValueError("Format PDS3 non géré : SAMPLE_TYPE UNSIGNED_INTEGER en 16 bits (ordre des octets inconnu).")
     return out
 
 
@@ -72,8 +86,7 @@ def read_product(path):
         label = parse_label(f.read(LABEL_MAX_BYTES))
         f.seek(label["image_offset"])
         raw = f.read()
-    dtype = np.dtype(">u2" if label["sample_type"] == "MSB_UNSIGNED_INTEGER" else "<u2") \
-        if label["sample_bits"] == 16 else np.dtype("u1")
+    dtype = np.dtype("<u2" if label["sample_bits"] == 16 else "u1")
     shape = (label["lines"], label["line_samples"]) + ((label["bands"],) if label["bands"] == 3 else ())
     count = int(np.prod(shape))
     if len(raw) < count * dtype.itemsize:

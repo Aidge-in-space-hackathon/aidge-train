@@ -284,8 +284,9 @@ def test_preset_values():
         ui.preset_values("inconnu")
 
 
-def launch(store, train_dir, mode="gris", **over):
-    split = write_split(train_dir, "lune", mode, rgb=mode == "rgb")
+def launch(store, train_dir, mode="gris", split_mode=None, **over):
+    split_mode = split_mode or mode
+    split = write_split(train_dir, "lune", split_mode, rgb=split_mode == "rgb")
     args = dict(name="lune-lro", author="Alice", split=str(split), mode=mode, base="factorized", quality=1,
                 lambdas=[0.0067, 0.0009, 0.0009], steps=100, batch_size=4, lr=1e-4, crop=64, n_patches=16, seed=1,
                 train_dir=train_dir)
@@ -1070,12 +1071,45 @@ def test_recuperation_demande_un_checkpoint(store, train_dir, tmp_path):
     assert not store.get(other).config.get("init_from")
 
 
+def _save_ck(path, **extra):
+    """! @brief Écrit un petit checkpoint lisible avec weights_only=True."""
+    import torch
+    torch.save({"state_dict": {"w": torch.zeros(1)}, **extra}, path)
+
+
 def test_finetuned_choices(tmp_path):
-    for n in ("bmshj2018-factorized-q1_ft3.pt", "bls2017_c1_N128.pt", "bmshj2018-hyperprior-q2_ft1.pt"):
-        (tmp_path / n).write_bytes(b"x")
-    names = [n for n, _ in ui.finetuned_choices(tmp_path)]
-    assert names == ["bmshj2018-factorized-q1_ft3.pt", "bmshj2018-hyperprior-q2_ft1.pt"]
+    _save_ck(tmp_path / "bmshj2018-factorized_c1_N128_ft3.pt", roundtrip={"ok": True, "bpp": 0.3, "symbols": 10})
+    _save_ck(tmp_path / "bmshj2018-factorized_c1_N64_ft4.pt", pruned={"N": 64, "M": 192, "kept": {}, "from": "x.pt"})
+    _save_ck(tmp_path / "bmshj2018-factorized_c1_N128_ft5.pt")                              # périodique : ni l'un ni l'autre
+    _save_ck(tmp_path / "bmshj2018-factorized_c1_N128_ft6.pt", pruned=None, roundtrip={"ok": False})
+    _save_ck(tmp_path / "bls2017_c1_N128.pt", roundtrip={"ok": True})                       # ancien format : hors motif
+    (tmp_path / "bmshj2018-hyperprior_ft1.pt").write_bytes(b"x")                           # illisible
+    choices = ui.finetuned_choices(tmp_path)
+    assert [Path(v).name for _, v in choices] == ["bmshj2018-factorized_c1_N128_ft3.pt", "bmshj2018-factorized_c1_N64_ft4.pt"]
+    assert "vérifié" in choices[0][0] and "élagué N64 M192" in choices[1][0]
     assert ui.finetuned_choices(tmp_path / "absent") == []
+
+
+def test_lancement_rgb_hyperprior(store, train_dir):
+    (jid,) = launch(store, train_dir, mode="rgb", base="hyperprior", quality=3, lambdas=[])
+    c = store.get(jid).config
+    assert (c["mode"], c["base"], c["quality"], c["in_ch"]) == ("rgb", "hyperprior", 3, 3)
+    with pytest.raises(ValueError, match="mode gris"):
+        launch(store, train_dir, mode="rgb", base="hyperprior", split_mode="gris")
+
+
+def test_echelle_suit_le_contrat(store, train_dir):
+    ids = launch(store, train_dir, mode="rgb", base="hyperprior", preset="Échelle de débit minimal (5 modèles)", lambdas=[])
+    cfgs = [store.get(i).config for i in ids]
+    assert [(c["quality"], c["lmbda"]) for c in cfgs] == [(1, 0.0018), (1, 0.0009), (1, 0.00045), (2, 0.0035), (3, 0.0067)]
+    assert {(c["name"], c["mode"], c["base"]) for c in cfgs} == {("lune-lro", "rgb", "hyperprior")}
+    assert ui.preset_values("Échelle de débit minimal (5 modèles)")["quality"] == 1
+
+
+def test_recuperation_propose_les_elagues(tmp_path):
+    _save_ck(tmp_path / "bmshj2018-factorized_c1_N64_ft4.pt", pruned={"N": 64, "M": 192, "kept": {}, "from": "x.pt"})
+    assert "roundtrip" not in __import__("torch").load(tmp_path / "bmshj2018-factorized_c1_N64_ft4.pt", weights_only=True)
+    assert len(ui.finetuned_choices(tmp_path)) == 1
 
 
 def test_echelle_de_debit_cree_une_serie(store, train_dir):

@@ -27,6 +27,8 @@ TILE_MIN, TILE_MAX = 16, 1024
 MAX_LABEL_LEN = 60
 ## Clés ajoutées à la configuration d'un job pour les colonnes de la base ; absentes d'OptimConfig.
 JOB_KEYS = ("in_ch", "N", "lmbda", "steps")
+## Budget mémoire par défaut : DDR allouable (Mo, sur les 512 Mo partagés de la PYNQ-Z2) et BRAM du FPGA (Kio).
+DEFAULT_DDR_BUDGET_MB, DEFAULT_BRAM_KIB = 256, 615
 ## Opérateurs qui restent en flottant dans la recette mixte (la GDN gelée).
 GDN_OPS = ["Sqrt", "Div", "Mul"]
 
