@@ -106,7 +106,7 @@ sources:
     url: https://hal.science/hal-05513843v1/document
     version: HAL hal-05513843v1
     file: erts2026_aidge_hal-05513843v1.pdf
-    sha256: c55011e38205b68bbfd245cd2275ca9764fafeafa152c21370217184646ad617
+    sha256: c6c925f9beaf0f5823b561ae58f8b40b686a26635286c2f3a855a314fb78b7cf
     license: CC BY 4.0
 
   # Documentation Aidge à la version des paquets pip utilisés (aidge-* 0.10.1, voir requirements.txt)
