@@ -9,17 +9,17 @@ from PIL import Image
 from aidge_in_space import pcam
 
 
-def make_pds(path, level, pixels, record=96, label_records=5, msb=False):
+def make_pds(path, level, pixels, record=96, label_records=5, msb=False, extra=(), sample_type=None, bits=None):
     """Écrit un fichier PDS3 : étiquette ASCII complétée jusqu'à label_records enregistrements, puis les pixels."""
-    bits = pixels.dtype.itemsize * 8
+    bits = bits or pixels.dtype.itemsize * 8
     bands = pixels.shape[2] if pixels.ndim == 3 else 1
-    sample_type = "MSB_UNSIGNED_INTEGER" if msb else "LSB_UNSIGNED_INTEGER"
+    sample_type = sample_type or ("MSB_UNSIGNED_INTEGER" if msb else "LSB_UNSIGNED_INTEGER")
     label = "\r\n".join([
         "PDS_VERSION_ID = PDS3", "RECORD_TYPE = FIXED_LENGTH", f"RECORD_BYTES = {record}",
         f"LABEL_RECORDS = {label_records}", f"^IMAGE = {label_records + 1}", f"PRODUCT_LEVEL = {level}",
         'GROUP = PCAM_PARM', '  BANDS = "360-780nm"', "END_GROUP = PCAM_PARM",
         "OBJECT = IMAGE", f"  BANDS = {bands}", f"  LINES = {pixels.shape[0]}", f"  LINE_SAMPLES = {pixels.shape[1]}",
-        f"  SAMPLE_TYPE = {sample_type}", f"  SAMPLE_BITS = {bits}", "END_OBJECT = IMAGE", "END", ""]).encode("ascii")
+        f"  SAMPLE_TYPE = {sample_type}", f"  SAMPLE_BITS = {bits}", *extra, "END_OBJECT = IMAGE", "END", ""]).encode("ascii")
     assert len(label) <= label_records * record
     data = pixels.astype(pixels.dtype.newbyteorder(">" if msb else "<")).tobytes()
     path.write_bytes(label.ljust(label_records * record, b" ") + data)
@@ -53,10 +53,36 @@ def test_etiquette_sans_taille_d_entete_codee_en_dur(tmp_path):
         assert np.array_equal(pixels, rgb)
 
 
-def test_octets_de_poids_fort_en_premier(tmp_path):
+@pytest.mark.parametrize("kw,message", [
+    (dict(msb=True), "MSB"),
+    (dict(sample_type="UNSIGNED_INTEGER"), "ordre des octets"),
+    (dict(sample_type="IEEE_REAL"), "SAMPLE_TYPE IEEE_REAL"),
+    (dict(bits=12), "12 bits"),
+    (dict(bits=32), "32 bits"),
+])
+def test_formats_non_geres_refuses(tmp_path, kw, message):
     raw = np.array([[1, 2], [3, 1000]], np.uint16)
-    _, pixels = pcam.read_product(make_pds(tmp_path / "m.IMG", "2B", raw, msb=True))
-    assert np.array_equal(pixels, raw)
+    with pytest.raises(ValueError, match=message) as e:
+        pcam.read_product(make_pds(tmp_path / "x.IMG", "2B", raw, **kw))
+    assert "non géré" in str(e.value)
+
+
+def test_bandes_non_entrelacees_refusees(tmp_path):
+    rgb = np.arange(2 * 2 * 3, dtype=np.uint8).reshape(2, 2, 3)
+    for storage in ("BAND_SEQUENTIAL", "LINE_INTERLEAVED"):
+        with pytest.raises(ValueError, match=storage):
+            pcam.read_product(make_pds(tmp_path / "x.IMG", "2C", rgb, extra=[f"  BAND_STORAGE_TYPE = {storage}"]))
+    _, pixels = pcam.read_product(make_pds(tmp_path / "ok.IMG", "2C", rgb, extra=["  BAND_STORAGE_TYPE = PIXEL_INTERLEAVED"]))
+    assert np.array_equal(pixels, rgb)
+    two = np.zeros((2, 2, 2), np.uint8)
+    with pytest.raises(ValueError, match="2 bandes"):
+        pcam.read_product(make_pds(tmp_path / "deux.IMG", "2C", two))
+
+
+def test_convert_product_ne_produit_pas_d_image_fausse(tmp_path):
+    raw = np.zeros((4, 8), np.uint16)
+    with pytest.raises(ValueError, match="MSB"):
+        pcam.convert_product(make_pds(tmp_path / "m.IMG", "2B", raw, msb=True))
 
 
 def test_superpixel_rggb():

@@ -47,8 +47,8 @@ CUSTOM_PRESET = "Personnalisé"
 RECOVERY_PRESET = "Récupération (repartir d'un modèle fine-tuné)"
 ## Libellé ajouté aux anciens entraînements Ballé 2017 (depuis zéro), lisibles mais non relançables.
 LEGACY_LABEL = "historique (Ballé 2017)"
-## Motif des checkpoints de fine-tuning bmshj2018 dans config.CKPT_DIR (départ possible d'une récupération).
-FINETUNED_PATTERN = "bmshj2018-*_ft*.pt"
+## Motif des checkpoints bmshj2018 dans config.CKPT_DIR (départ possible d'une récupération, après tri par clé).
+FINETUNED_PATTERN = "bmshj2018-*.pt"
 ## Préréglages affichés -> clé de training.config.PRESETS, ou None (réglages libres).
 PRESET_CHOICES = {"Test rapide (quelques minutes)": "test_rapide",
                   "Échelle de débit minimal (5 modèles)": "echelle_debit_minimal",
@@ -647,18 +647,51 @@ def needs_init_from(preset):
     return PRESET_CHOICES.get(preset) == "recuperation"
 
 
+def _start_kind(path):
+    """! @brief Rôle d'un checkpoint comme départ de récupération : @c "pruned", @c "verified" ou None.
+
+    Un checkpoint élagué (clé @c pruned non nulle) n'a pas de clé @c roundtrip : il est accepté pour cela. Un
+    fine-tuné ne l'est que s'il porte un contrôle de bout en bout réussi (checkpoint final).
+    @param path  Fichier du checkpoint.
+    @return Couple (@c "pruned" ou @c "verified", détail N et M) ; None si illisible, périodique ou d'un autre format.
+    """
+    import torch
+    try:
+        ck = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    except Exception:
+        return None
+    if not isinstance(ck, dict):
+        return None
+    pruned = ck.get("pruned")
+    if isinstance(pruned, dict):
+        return "pruned", f"N{pruned.get('N')} M{pruned.get('M')}"
+    rt = ck.get("roundtrip")
+    if isinstance(rt, dict) and rt.get("ok") is True:
+        return "verified", ""
+    return None
+
+
 def finetuned_choices(ckpt_dir=None):
-    """! @brief Checkpoints fine-tunés présents : couples (nom du fichier, chemin) pour le départ d'une récupération.
+    """! @brief Checkpoints proposés au départ d'une récupération : élagués, et fine-tunés vérifiés.
 
     @param ckpt_dir  Dossier des checkpoints ; None : config.CKPT_DIR (lu à l'appel).
-    @return Liste de couples, triée par nom ; chemins relatifs au dépôt (notation POSIX) si possible.
+    @return Couples (libellé, chemin), triés par nom ; le libellé indique « élagué N.. M.. » ou « vérifié » ; chemins
+            relatifs au dépôt (notation POSIX) si possible. Les fichiers illisibles et les checkpoints périodiques
+            (sans @c roundtrip ni @c pruned) sont omis.
     """
     folder = Path(config.CKPT_DIR if ckpt_dir is None else ckpt_dir)
     try:
         paths = sorted(folder.glob(FINETUNED_PATTERN))
     except OSError:
         return []
-    return [(p.name, _portable_path(p)) for p in paths]
+    out = []
+    for p in paths:
+        kind = _start_kind(p)
+        if kind is None:
+            continue
+        tag = f"élagué {kind[1]}" if kind[0] == "pruned" else "vérifié"
+        out.append((f"{p.name} ({tag})", _portable_path(p)))
+    return out
 
 
 def split_choices(folder=None):
