@@ -31,7 +31,7 @@ from . import config, pcam, ui_style
 from .dataset_catalog import CATALOG, download_archive
 from .images import IMAGE_EXTS, MODE_LABELS, list_images
 from .jobs import STATUS_LABELS, JobStore, is_legacy
-from .splits import list_splits, load_split, validate_split
+from .splits import auto_split, list_splits, load_split, validate_split
 from .training.imaging import to_8bit
 from .training.config import BASES, LAMBDAS, PRESETS, FinetuneConfig, preset_configs, schedule_for
 
@@ -41,6 +41,10 @@ QUALITY_CHOICES = list(LAMBDAS)
 BASE_CHOICES = [("Factorisé (voie carte)", "factorized"), ("Hyperprior (référence)", "hyperprior")]
 ## Choix de λ proposés (convention CompressAI) : ceux des qualités et ceux de l'échelle de débit minimal.
 LAMBDA_CHOICES = sorted(set(LAMBDAS.values()) | {0.0009, 0.00045})
+## Valeur du menu Split qui découpe le jeu d'images choisi (splits.auto_split()).
+AUTO_SPLIT = "auto"
+## Libellé de AUTO_SPLIT.
+AUTO_SPLIT_LABEL = "Automatique (découpe le jeu d'images choisi)"
 ## Libellé du préréglage libre.
 CUSTOM_PRESET = "Personnalisé"
 ## Libellé du préréglage qui repart d'un modèle déjà fine-tuné (il demande un checkpoint de départ).
@@ -711,6 +715,14 @@ def split_choices(folder=None):
     return out
 
 
+def form_split_choices():
+    """! @brief Choix du menu Split : le split automatique, puis ceux de split_choices().
+
+    @return Liste de couples (libellé, valeur) ; la valeur du premier est AUTO_SPLIT.
+    """
+    return [(AUTO_SPLIT_LABEL, AUTO_SPLIT)] + split_choices()
+
+
 def _portable_path(path):
     """! @brief Chemin relatif à config.ROOT en notation POSIX si possible, sinon absolu."""
     p = Path(path).resolve()
@@ -731,7 +743,7 @@ def _num(field, v):
 
 
 def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps, batch_size, lr, crop,
-                n_patches, seed, preset=None, train_dir=None, init_from=None):
+                n_patches, seed, preset=None, train_dir=None, init_from=None, dataset=None):
     """! @brief Crée les jobs de fine-tuning d'un formulaire (tout ou rien).
 
     Un job par λ coché (aucun λ coché : un job au λ de la qualité). Avec le préréglage à plusieurs jobs
@@ -740,7 +752,7 @@ def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps,
     @param store       JobStore.
     @param name        Nom du run (obligatoire).
     @param author      Auteur (facultatif).
-    @param split       Fichier de split (relatif au dépôt ou absolu), voir split_choices().
+    @param split       Fichier de split (relatif au dépôt ou absolu), voir split_choices(), ou AUTO_SPLIT.
     @param mode        @c "gris" ou @c "rgb" (doit être celui du split).
     @param base        @c "factorized" ou @c "hyperprior".
     @param quality     Qualité CompressAI de départ (1 à 8).
@@ -754,6 +766,7 @@ def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps,
     @param preset      Libellé de PRESET_CHOICES, ou None.
     @param train_dir   Dossier des données du split ; None : config.TRAIN_DIR.
     @param init_from   Checkpoint fine-tuné de départ ; obligatoire avec le préréglage de récupération, ignoré sinon.
+    @param dataset     Jeu d'images découpé quand @p split vaut AUTO_SPLIT, ignoré sinon.
     @return Identifiants des jobs créés, dans l'ordre de création.
     @throws ValueError (dont ConfigError) si le nom est vide, si le split est absent, invalide ou d'un autre
             mode, ou si un réglage est invalide.
@@ -767,6 +780,8 @@ def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps,
         raise ValueError("Choisissez un split (fichier splits/<nom>.json : dossiers d'entraînement, de "
                          "validation et de test).")
     from .training.config import resolve_path
+    if split == AUTO_SPLIT:
+        split = str(auto_split(dataset, mode, train_dir))
     s = validate_split(load_split(resolve_path(split)), train_dir)
     if s.mode != mode:
         raise ValueError(f"Le split « {s.name} » est en mode {s.mode} : choisissez ce mode ou un autre split.")
@@ -1271,7 +1286,7 @@ def build_tabs(store=None, tabs=None):
     mark_codecs_loaded({j.id for j in visible_jobs(store) if j.status == "done"})
     ds_choices = dataset_choices()
     ds_names = [v for _, v in ds_choices]
-    sp_choices = split_choices()
+    sp_choices = form_split_choices()
     first = {**FORM_DEFAULTS, **preset_values(next(iter(PRESET_CHOICES)))}
     nav = [tabs] if tabs is not None else []
     jobs0 = job_choices(store)
@@ -1298,10 +1313,11 @@ def build_tabs(store=None, tabs=None):
                         t_name = gr.Textbox(label="Nom du run", placeholder="lune-essai-1",
                                             info="Regroupe les modèles de cet entraînement.")
                         t_author = gr.Textbox(label="Auteur", info="Facultatif : votre prénom.")
-                with ui_style.card("Images d'entraînement", "Le split dit quels dossiers servent à l'entraînement, "
+                with ui_style.card("Images d'entraînement", "Le split dit quelles images servent à l'entraînement, "
                                    "à la validation et au test."):
-                    t_split = gr.Dropdown(sp_choices, value=sp_choices[0][1] if sp_choices else None, label="Split",
-                                          info="Fichier splits/<nom>.json du dépôt.")
+                    t_split = gr.Dropdown(sp_choices, value=AUTO_SPLIT, label="Split",
+                                          info="Automatique : 80 / 10 / 10 du jeu d'images ci-dessous. Les autres "
+                                          "choix ont leurs propres dossiers et ignorent ce menu.")
                     t_dataset = gr.Dropdown(ds_choices, value=ds_names[0] if ds_names else None, label="Jeu d'images")
                     d_gallery = gr.Gallery(dataset_samples(ds_names[0]) if ds_names else [], label="Aperçu du jeu",
                                            show_label=False, columns=6, height=130, object_fit="contain")
@@ -1448,7 +1464,7 @@ def build_tabs(store=None, tabs=None):
 
     # Splits existants à l'instant (chemins).
     def splits_now():
-        return [v for _, v in split_choices()]
+        return [v for _, v in form_split_choices()]
 
     # Met à jour l'encart d'estimation.
     def on_estimate(m, b, q):
@@ -1467,14 +1483,16 @@ def build_tabs(store=None, tabs=None):
         try:
             ids = launch_jobs(store, v["name"], v["author"], v["split"], v["mode"], v["base"], v["quality"],
                               v["lambdas"], v["steps"], v["batch_size"], v["lr"], v["crop"], v["n_patches"],
-                              v["seed"], preset=v["preset"], init_from=v["init_from"])
+                              v["seed"], preset=v["preset"], init_from=v["init_from"], dataset=vals[-1])
         except ValueError as e:
             raise gr.Error(str(e)) from None
         txt = "Entraînements créés : " + ", ".join(f"n°{i}" for i in ids) + "."
+        if v["split"] == AUTO_SPLIT:
+            txt += f" Split automatique : `{store.get(ids[0]).config['split']}`."
         gr.Info(txt)
         return [txt, jobs_table(store), gr.update(choices=job_choices(store), value=ids[0])] + go("suivi")
 
-    t_go.click(on_launch, form, [t_result, s_table, s_pick] + nav)
+    t_go.click(on_launch, form + [t_dataset], [t_result, s_table, s_pick] + nav)
 
     # ---- callbacks Suivre
     # Détail d'un job pour les trois zones d'affichage.
@@ -1522,7 +1540,7 @@ def build_tabs(store=None, tabs=None):
 
     # Ouverture de l'onglet Fine-tuner : jeux et splits créés depuis une autre session.
     def on_train_tab(current, current_split):
-        return choice_update(dataset_choices(), current), choice_update(split_choices(), current_split)
+        return choice_update(dataset_choices(), current), choice_update(form_split_choices(), current_split)
 
     tab_train.select(on_train_tab, [t_dataset, t_split], [t_dataset, t_split], show_progress="hidden")
 
