@@ -22,7 +22,7 @@ from PIL import Image
 matplotlib.use("Agg")
 ui = pytest.importorskip("aidge_in_space.ui_training")
 
-from aidge_in_space import config   # noqa: E402
+from aidge_in_space import config, splits   # noqa: E402
 from aidge_in_space.dataset_catalog import CATALOG, CatalogEntry   # noqa: E402
 from aidge_in_space.jobs import JobStore   # noqa: E402
 from aidge_in_space.training import FinetuneConfig   # noqa: E402
@@ -358,6 +358,59 @@ def test_split_choices(tmp_path):
     (split.parent / "casse.json").write_text("{", encoding="utf-8")
     assert [lbl for lbl, _ in ui.split_choices(split.parent)] == ["casse (illisible)", "lune (gris)"]
     assert ui.split_choices(tmp_path / "absent") == []
+
+
+# --- split automatique ----------------------------------------------------------------------
+
+def fill_dataset(folder, n, seed=0):
+    """n images grises distinctes dans folder."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for i in range(n):
+        arr = np.random.default_rng(seed + i).integers(0, 256, (96, 96), dtype=np.uint8)
+        Image.fromarray(arr).save(folder / f"{i}.png")
+
+
+def test_split_auto_par_images(store, train_dir):
+    fill_dataset(train_dir / "lune", 20)
+    (jid,) = ui.launch_jobs(store, "n", "", ui.AUTO_SPLIT, "gris", "factorized", 1, [], 10, 2, 1e-4, 64, 4, 1,
+                            train_dir=train_dir, dataset="lune")
+    path = Path(store.get(jid).config["split"])
+    s = splits.validate_split(splits.load_split(path), train_dir)
+    assert path.parent == train_dir.parent / "splits" and s.mode == "gris"
+    assert [len(s.folders(p)) for p in splits.PARTS] == [16, 2, 2]
+    assert len(set(s.train + s.val + s.test)) == 20                                    # tout, sans doublon
+    assert splits.auto_split("lune", "gris", train_dir) == path                        # reproductible
+    before = path.read_text(encoding="utf-8")
+    fill_dataset(train_dir / "lune" / "ajout", 5, seed=100)
+    assert splits.auto_split("lune", "gris", train_dir) != path                        # jeu changé : autre fichier
+    assert path.read_text(encoding="utf-8") == before                                  # l'ancien reste intact
+
+
+def test_split_auto_par_dossiers(train_dir):
+    for i, site in enumerate(("s1", "s2", "s3", "s4")):
+        fill_dataset(train_dir / "pcam" / site, 2, seed=10 * i)
+    s = splits.validate_split(splits.load_split(splits.auto_split("pcam", "gris", train_dir)), train_dir)
+    assert (s.train, s.val, s.test) == (("pcam/s1", "pcam/s2"), ("pcam/s3",), ("pcam/s4",))
+
+
+@pytest.mark.parametrize("dataset, n, mode", [(None, 0, "gris"), ("absent", 0, "gris"), ("lune", 2, "gris"),
+                                              ("lune", 8, "rgb")])
+def test_split_auto_refuse(store, train_dir, dataset, n, mode):
+    fill_dataset(train_dir / "lune", n)
+    with pytest.raises(ValueError):
+        ui.launch_jobs(store, "n", "", ui.AUTO_SPLIT, mode, "factorized", 1, [], 10, 2, 1e-4, 64, 4, 1,
+                       train_dir=train_dir, dataset=dataset)
+    assert store.list_jobs() == []
+
+
+def test_split_auto_propose_et_liste(train_dir, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", train_dir.parent)
+    monkeypatch.setattr(config, "TRAIN_DIR", train_dir)
+    fill_dataset(train_dir / "lune", 4)
+    path = splits.auto_split("lune", "gris")
+    choices = ui.form_split_choices()
+    assert choices[0] == (ui.AUTO_SPLIT_LABEL, ui.AUTO_SPLIT)
+    assert (f"{path.stem} (gris)", f"splits/{path.name}") in choices
 
 
 # --- suivi ----------------------------------------------------------------------------------

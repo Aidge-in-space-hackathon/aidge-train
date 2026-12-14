@@ -1,15 +1,19 @@
-"""! @brief Splits des données : quels dossiers de data/train servent à l'entraînement, à la validation et au test.
+"""! @brief Splits des données : ce qui, dans data/train, sert à l'entraînement, à la validation et au test.
 
-Un split est un fichier JSON versionné (splits/<nom>.json), sans aucune image :
+Un split est un fichier JSON, sans aucune image :
 
     {"name": "lunaire-v1", "mode": "gris",
      "train": ["change3-pcam/station-01"], "val": ["change3-pcam/station-02"], "test": ["curiosity/sol-0100"]}
 
-Les chemins sont relatifs à data/train (config.TRAIN_DIR). Un dossier n'apparaît que dans un seul ensemble,
-et un dossier d'un ensemble n'en contient pas un autre ; au moins un dossier est réservé au test.
+Les entrées sont des dossiers ou des images, en chemins relatifs à data/train (config.TRAIN_DIR). Une entrée
+n'apparaît que dans un seul ensemble et n'en contient pas une d'un autre ensemble ; chaque ensemble en a au
+moins une. Les splits écrits à la main sont versionnés dans splits/ ; les splits automatiques (auto_split())
+sont générés dans data/splits/, partagé entre l'interface et le worker.
 Contrat : docs/conception_finetuning.md (§ 9). Module sans torch.
 """
+import hashlib
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -25,6 +29,8 @@ PARTS = ("train", "val", "test")
 KEYS = ("name", "mode") + PARTS
 ## Extensions d'images reconnues (les mêmes que aidge_in_space.images.IMAGE_EXTS, sans importer torch).
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
+## Part d'un split automatique réservée à la validation, et autant au test (au moins une entrée chacun).
+AUTO_HELD_OUT = 0.1
 
 
 def list_images(folder) -> list:
@@ -118,18 +124,36 @@ def load_split(path) -> Split:
     return split_from_dict(data)
 
 
-def _overlaps(a: str, b: str) -> bool:
-    """! @brief Vrai si deux dossiers relatifs sont égaux ou si l'un contient l'autre."""
-    pa, pb = PurePosixPath(a).parts, PurePosixPath(b).parts
-    n = min(len(pa), len(pb))
-    return pa[:n] == pb[:n]
+def _check_disjoint(split: Split):
+    """! @brief Vérifie qu'aucune entrée n'est égale à une entrée d'un autre ensemble, ni contenue dedans.
+
+    Le coût reste linéaire : un split automatique liste des milliers d'images.
+    @param split  Split à vérifier.
+    @throws ConfigError au premier recouvrement.
+    """
+    def overlap(a, part_a, b, part_b):
+        """! @brief Erreur de recouvrement entre deux entrées."""
+        return ConfigError(f"split « {split.name} » : « {a} » ({part_a}) et « {b} » ({part_b}) se recouvrent ; "
+                           f"un dossier source n'appartient qu'à un seul ensemble")
+
+    owner = {}
+    for part in PARTS:
+        for f in split.folders(part):
+            other, other_part = owner.setdefault(PurePosixPath(f).parts, (f, part))
+            if other_part != part:
+                raise overlap(other, other_part, f, part)
+    for key, (f, part) in owner.items():
+        for n in range(len(key)):
+            parent = owner.get(key[:n])
+            if parent and parent[1] != part:
+                raise overlap(*parent, f, part)
 
 
 def validate_split(split: Split, root=None) -> Split:
     """! @brief Vérifie un split contre le disque.
 
-    Chaque ensemble a au moins un dossier ; aucun dossier n'apparaît dans deux ensembles (ni ne contient
-    un dossier d'un autre ensemble) ; chaque dossier existe sous @p root.
+    Chaque ensemble a au moins une entrée ; aucune entrée n'apparaît dans deux ensembles (ni ne contient
+    une entrée d'un autre ensemble) ; chaque dossier ou image existe sous @p root.
     @param split  Split à vérifier.
     @param root   Dossier des données ; None : config.TRAIN_DIR (lu à l'appel).
     @return Le même split.
@@ -140,16 +164,11 @@ def validate_split(split: Split, root=None) -> Split:
         if not split.folders(part):
             what = "au moins un site entier doit être réservé au test" if part == "test" else "dossier attendu"
             raise ConfigError(f"split « {split.name} » : ensemble « {part} » vide ({what})")
-    for i, a in enumerate(PARTS):
-        for b in PARTS[i + 1:]:
-            for fa in split.folders(a):
-                for fb in split.folders(b):
-                    if _overlaps(fa, fb):
-                        raise ConfigError(f"split « {split.name} » : « {fa} » ({a}) et « {fb} » ({b}) se recouvrent ; "
-                                          f"un dossier source n'appartient qu'à un seul ensemble")
+    _check_disjoint(split)
     for part in PARTS:
         for f in split.folders(part):
-            if not (root / f).is_dir():
+            path = root / f
+            if not (path.is_dir() or (path.suffix.lower() in IMAGE_EXTS and path.is_file())):
                 raise ConfigError(f"split « {split.name} » : dossier absent ({part}) : {root / f}")
     return split
 
@@ -181,7 +200,14 @@ def split_images(split: Split, part: str, root=None, warn=None) -> list:
     """
     root = Path(root) if root is not None else Path(config.TRAIN_DIR)
     warn = warn or (lambda msg: print(msg, flush=True))
-    paths = sorted({p for f in split.folders(part) for p in list_images(root / f)})
+    found = set()
+    for f in split.folders(part):
+        path = root / f
+        if path.suffix.lower() in IMAGE_EXTS and path.is_file():
+            found.add(path)
+        else:
+            found.update(list_images(path))
+    paths = sorted(found)
     if split.mode != "rgb":
         return paths
     kept, gray = [], []
@@ -204,11 +230,70 @@ def splits_dir() -> Path:
     return Path(config.ROOT) / "splits"
 
 
+def auto_splits_dir(train_dir=None) -> Path:
+    """! @brief Dossier des splits automatiques : splits/ à côté des jeux (data/splits).
+
+    @param train_dir  Dossier des jeux ; None : config.TRAIN_DIR (lu à l'appel).
+    @return Chemin du dossier (peut ne pas exister).
+    """
+    return Path(config.TRAIN_DIR if train_dir is None else train_dir).parent / "splits"
+
+
 def list_splits(folder=None) -> list:
     """! @brief Fichiers de split d'un dossier, triés par nom.
 
-    @param folder  Dossier ; None : splits_dir().
+    @param folder  Dossier ; None : splits_dir() puis auto_splits_dir().
     @return Chemins des fichiers @c *.json (liste vide si le dossier est absent).
     """
-    folder = Path(folder) if folder is not None else splits_dir()
-    return sorted(folder.glob("*.json")) if folder.is_dir() else []
+    folders = [Path(folder)] if folder is not None else [splits_dir(), auto_splits_dir()]
+    return [p for d in folders if d.is_dir() for p in sorted(d.glob("*.json"))]
+
+
+def auto_split(dataset: str, mode: str, train_dir=None) -> Path:
+    """! @brief Découpe un jeu d'images en entraînement, validation et test, et écrit le split.
+
+    Si le jeu est rangé en au moins trois sous-dossiers (sites, séquences) sans image à sa racine, des
+    sous-dossiers entiers sont répartis, les derniers par ordre de nom allant à la validation puis au test.
+    Sinon ce sont les images, dans un ordre pseudo-aléatoire reproductible (empreinte du chemin). La validation
+    et le test reçoivent chacun AUTO_HELD_OUT des entrées, au moins une.
+    En RGB, les images grises sont écartées avant le découpage.
+    Le nom du fichier contient une empreinte du découpage : un split déjà écrit n'est jamais modifié, un jeu
+    qui a changé en produit un nouveau.
+    @param dataset    Nom du jeu (dossier de data/train).
+    @param mode       @c "gris" ou @c "rgb".
+    @param train_dir  Dossier des jeux ; None : config.TRAIN_DIR.
+    @return Chemin du fichier de split.
+    @throws ConfigError si le jeu est absent ou contient moins de trois images utilisables.
+    """
+    train_dir = Path(config.TRAIN_DIR if train_dir is None else train_dir)
+    if mode not in MODES:
+        raise ConfigError(f"split : mode gris ou rgb attendu (reçu {mode!r})")
+    root = train_dir / (dataset or "")
+    if not dataset or not root.is_dir():
+        raise ConfigError("Choisissez un jeu d'images pour le split automatique (ou ajoutez-en un avec "
+                          "« Ajouter des images »).")
+    images = list_images(root)
+    if mode == "rgb":
+        images = split_images(Split(dataset, mode, (dataset,), (), ()), "train", train_dir)
+    if len(images) < len(PARTS):
+        what = "en couleur " if mode == "rgb" else ""
+        raise ConfigError(f"Jeu « {dataset} » : au moins {len(PARTS)} images {what}sont nécessaires pour le découper "
+                          f"({len(images)} trouvée(s)).")
+    relative = [p.relative_to(train_dir) for p in images]
+    folders = sorted({"/".join(p.parts[:2]) for p in relative if len(p.parts) > 2})
+    if len(folders) >= len(PARTS) and all(len(p.parts) > 2 for p in relative):
+        units = folders
+    else:
+        units = sorted((p.as_posix() for p in relative), key=lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest())
+    n = max(1, round(len(units) * AUTO_HELD_OUT))
+    parts = {"train": sorted(units[:-2 * n]), "val": sorted(units[-2 * n:-n]), "test": sorted(units[-n:])}
+    digest = hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()[:8]
+    name = f"auto-{dataset}-{mode}-{digest}"
+    path = auto_splits_dir(train_dir) / f"{name}.json"
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+        tmp.write_text(json.dumps({"name": name, "mode": mode, **parts}, ensure_ascii=False, indent=1),
+                       encoding="utf-8")
+        tmp.replace(path)
+    return path
