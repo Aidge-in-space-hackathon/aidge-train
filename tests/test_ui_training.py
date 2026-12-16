@@ -370,7 +370,9 @@ def fill_dataset(folder, n, seed=0):
         Image.fromarray(arr).save(folder / f"{i}.png")
 
 
-def test_split_auto_par_images(store, train_dir):
+def test_split_auto_par_images(store, train_dir, monkeypatch):
+    from aidge_in_space.training import loop
+    monkeypatch.setattr(config, "TRAIN_DIR", train_dir)
     fill_dataset(train_dir / "lune", 20)
     (jid,) = ui.launch_jobs(store, "n", "", ui.AUTO_SPLIT, "gris", "factorized", 1, [], 10, 2, 1e-4, 64, 4, 1,
                             train_dir=train_dir, dataset="lune")
@@ -379,6 +381,8 @@ def test_split_auto_par_images(store, train_dir):
     assert path.parent == train_dir.parent / "splits" and s.mode == "gris"
     assert [len(s.folders(p)) for p in splits.PARTS] == [16, 2, 2]
     assert len(set(s.train + s.val + s.test)) == 20                                    # tout, sans doublon
+    _, train_paths, val_paths = loop._pick_data(FinetuneConfig.from_job(store.get(jid).config))
+    assert len(train_paths) == 16 and len(val_paths) == 2                              # ce que lit la boucle
     assert splits.auto_split("lune", "gris", train_dir) == path                        # reproductible
     before = path.read_text(encoding="utf-8")
     fill_dataset(train_dir / "lune" / "ajout", 5, seed=100)

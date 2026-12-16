@@ -111,19 +111,23 @@ Faites toujours un test rapide avant un long entraînement : il vérifie que tou
 4. Choisissez la **base** : `factorized` (la voie carte, celle qui ira sur la carte) ou `hyperprior` (la référence, plus lourde).
 5. Choisissez la **qualité** (1 à 8) : elle fixe la taille du modèle et le λ par défaut. Plus la qualité est haute, plus le débit est élevé.
 6. Choisissez le **mode** : gris (pour la voie carte) ou couleur (RGB).
-7. Choisissez le **split** : c'est le fichier qui dit quels dossiers d'images servent à l'entraînement, à la validation et au test (voir ci-dessous). Il est obligatoire.
+7. Choisissez le **split** : il dit quelles images servent à l'entraînement, à la validation et au test (voir ci-dessous). Par défaut il est **Automatique** : choisissez simplement le **jeu d'images**.
 8. Réglez le **λ** si besoin. Laissé vide, il prend la valeur de la qualité. L'interface affiche sa conversion vers l'ancienne échelle de 2017 : λ de 2017 = λ × 65 025 (par exemple, λ = 0,0018 correspond à environ 117). Les anciens λ (par exemple 2048) ne se lisent donc plus directement.
 9. Réglez le **nombre de pas** si besoin, puis cliquez sur le bouton de lancement. L'interface passe toute seule dans l'onglet **2. Suivre**, sur le premier job créé.
 
 ### Les splits
 
-Un split est un petit fichier versionné dans le dépôt, `splits/<nom>.json`, sans aucune image. Il liste les dossiers d'images (dans `data/train/`) pour trois usages :
+Un split est un petit fichier JSON, sans aucune image. Il liste des dossiers ou des images (dans `data/train/`) pour trois usages :
 
 - **train** : les images sur lesquelles le modèle apprend ;
 - **val** : les images qui servent à mesurer les progrès pendant l'entraînement ;
 - **test** : les images qui ne servent jamais à l'entraînement, pour juger le modèle à la fin.
 
-Un dossier n'apparaît que dans un seul de ces ensembles, et au moins un site est réservé au test. Deux splits lunaires sont fournis :
+Un dossier ou une image n'apparaît que dans un seul de ces ensembles.
+
+**Split automatique** (choix par défaut du menu) : au lancement, le jeu choisi dans « Jeu d'images » est découpé en 80 % train, 10 % val et 10 % test (au moins une entrée pour val et pour test, il faut donc au moins 3 images). Si le jeu est rangé en au moins 3 sous-dossiers, sans image à la racine, des sous-dossiers entiers sont répartis ; sinon ce sont les images. Le résultat est écrit dans `data/splits/auto-<jeu>-<mode>-<empreinte>.json` et n'est plus modifié : si vous ajoutez des images, un nouveau split est créé. Des images tirées d'un même site se ressemblent : pour la preuve de compression, préférez les splits lunaires, qui réservent un site entier au test.
+
+Deux splits lunaires, écrits à la main et versionnés dans `splits/`, réservent au moins un site au test. Ils demandent le jeu `change3-pcam` :
 
 - `lunaire-gris-v1` (gris) : station PCAM 0006 pour l'entraînement, 0007 pour la validation, 0008 pour le test (la station 0005, brute et sombre, est écartée pour l'instant) ;
 - `lunaire-rgb-v1` (couleur) : station 0006 pour l'entraînement, 0007 pour la validation, 0008 pour le test (la station 0005 n'a que du gris).
@@ -293,4 +297,4 @@ Si le problème persiste, notez le numéro du job et le message d'erreur et tran
 - **Un GPU est conseillé** pour les fine-tunings complets. Le PC de l'équipe a une carte NVIDIA, mais l'installation par défaut utilise le processeur seul ; voir le [README](../README.md) pour installer la version GPU de PyTorch.
 - **Où sont les fichiers ?** Les modèles fine-tunés sont dans `outputs/checkpoints/`, sous un nom du type `bmshj2018-factorized_c1_N128_M192_q1_lambda0.0018_ft12.pt` (le numéro est celui du job). Les fichiers ONNX sont dans `outputs/checkpoints/onnx/`. Les journaux et la file d'attente sont dans `outputs/runs/`. Les variantes Aidge et leur code sont dans `outputs/optim/`. Ces dossiers ne sont pas versionnés.
 - **Ne supprimez pas** `outputs/runs/runs.sqlite` : c'est la mémoire de la file d'attente.
-- Les jeux d'images sont dans `data/train/`, un sous-dossier par jeu. Les splits, eux, sont dans `splits/` à la racine du dépôt.
+- Les jeux d'images sont dans `data/train/`, un sous-dossier par jeu. Les splits versionnés sont dans `splits/` à la racine du dépôt, les splits automatiques dans `data/splits/`.

@@ -136,6 +136,8 @@ Test obligatoire (`tests/test_finetune.py`, sans réseau : poids aléatoires per
 
   Chemins relatifs à `data/train/`. Un dossier source n'apparaît que dans un seul ensemble ; au moins un site entier est réservé au test ; `validate_split()` le vérifie et refuse aussi un dossier absent. Kodak reste un second jeu de test.
 
+**Split automatique** (ajouté le 2026-12-14) : `splits.auto_split()` découpe un jeu en 80 / 10 / 10 et écrit `data/splits/auto-<jeu>-<mode>-<empreinte>.json` (partagé entre interface et worker, jamais réécrit). Il répartit des sous-dossiers entiers quand le jeu en a au moins trois et aucune image à la racine, sinon des images : dans ce second cas, aucun site n'est réservé au test. La preuve de compression reste fondée sur les splits lunaires versionnés.
+
 **Écarts acceptés en vague 1** : `validate_split()` exige en plus que les ensembles `train` et `val` ne soient pas vides, et refuse les dossiers imbriqués entre ensembles (un dossier ne peut pas être le parent ou l'enfant d'un dossier d'un autre ensemble).
 - Gris : luminance BT.601 (`Image.convert("L")`, déjà utilisée par `images.load_image`). RGB : une image dont les trois canaux sont égaux est écartée avec un avertissement, jamais comptée comme couleur.
 
