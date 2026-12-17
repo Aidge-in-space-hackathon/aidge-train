@@ -112,8 +112,9 @@ class AidgeVariantCodec(LearnedCodec):
             calibration = np.load(Path(report["_dir"]) / "calib.npz")["tiles"]
             if self.recipe == "fp32":
                 g = graph.import_encoder(encoder, self.tile)
-            elif self.recipe == "mixte":
-                g = ptq.build_mixed(encoder, self.tile, calibration, ptq_cfg["clipping"], ptq_cfg["per_channel"])
+            elif self.recipe in ("mixte", "mixte4"):
+                bits = ptq.BITS_INT4 if self.recipe == "mixte4" else ptq.BITS_MIXED
+                g = ptq.build_mixed(encoder, self.tile, calibration, ptq_cfg["clipping"], ptq_cfg["per_channel"], bits)
             else:
                 g = ptq.try_int8(encoder, self.tile, calibration, ptq_cfg["clipping"], ptq_cfg["per_channel"])["graph"]
                 if g is None:

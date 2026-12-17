@@ -364,6 +364,8 @@ def _run_recipe(cfg, recipe, data, calibration, control, reference, folder, repo
         build = lambda: graph.import_encoder(encoder, tile)
     elif recipe in ("mixte", "mixte4"):
         bits = ptq.BITS_INT4 if recipe == "mixte4" else ptq.BITS_MIXED
+        if bits == ptq.BITS_INT4:  # réglages réellement appliqués : ceux de l'utilisateur sont ignorés pour INT4
+            variant["ptq_applique"] = {"clipping": ptq.INT4_CLIPPING, "per_channel": ptq.INT4_PER_CHANNEL}
         build = lambda: ptq.build_mixed(encoder, tile, calibration, clip, per_channel, bits)
     else:
         attempt = ptq.try_int8(encoder, tile, calibration, clip, per_channel)

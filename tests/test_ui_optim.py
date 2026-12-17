@@ -273,6 +273,25 @@ def test_les_variantes_restent_decouvertes_par_les_onglets_3_et_4(tmp_path, monk
     assert {c.recipe for c in found} == {"fp32", "mixte", "mixte4"} and all(c.N == 128 and c.in_ch == 3 for c in found)
 
 
+def test_codec_mixte4_reconstruit_avec_4_bits(tmp_path, monkeypatch):
+    """! @brief Le codec d'une variante mixte4 reconstruit son graphe avec bits=4 (et mixte avec bits=8), jamais par try_int8."""
+    import numpy as np
+    from aidge_in_space.codecs import aidge_variants
+    from aidge_in_space.optim import graph, ptq
+    np.savez(tmp_path / "calib.npz", tiles=np.zeros((1, 1, 8, 8), dtype=np.float32))
+    calls = []
+    monkeypatch.setattr(ptq, "build_mixed", lambda enc, tile, cal, clip, pc, bits: calls.append(bits) or "g")
+    monkeypatch.setattr(ptq, "try_int8", lambda *a, **k: pytest.fail("try_int8 ne doit pas être appelé"))
+    monkeypatch.setattr(graph, "Runner", lambda g: g)
+    for recipe, bits in (("mixte4", 4), ("mixte", 8)):
+        codec = object.__new__(aidge_variants.AidgeVariantCodec)
+        codec.recipe, codec.tile = recipe, (1, 8, 8)
+        codec._by_value = {1: {"_dir": str(tmp_path), "config": {"ptq": {"clipping": "MSE", "per_channel": True}}}}
+        model = type("M", (), {})()
+        codec.model = codec.encoder = lambda level, model=model: model
+        assert codec._graph_runner(type("L", (), {"value": 1})()) == "g" and calls[-1] == bits
+
+
 def test_onglet_se_construit(tmp_path, monkeypatch):
     """! @brief L'onglet se construit sans exception, sans modèle ni rapport."""
     import gradio as gr
