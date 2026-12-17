@@ -84,7 +84,7 @@ def test_proof_table_vs_j2k_and_base():
     assert row["BD-rate MS-SSIM vs modèle de base"].startswith("-")
     # courbes sans la colonne hors en-tête (ancien CSV) : repli sur le fichier complet, signalé
     assert row["bpp à 28 dB, fichier complet"] == 0.2 and row["taux à 28 dB"] == 120
-    assert row["bpp à 28 dB, hors en-tête"] == "absent" and row["débit utilisé"] == "fichier complet"
+    assert row["bpp à 28 dB, hors en-tête"] == "absent" and row["débit utilisé"].startswith("repli sur le fichier complet")
     jrow = t[t["courbe"] == "JPEG 2000"].iloc[0]
     assert jrow["BD-rate PSNR vs JPEG 2000"] == "-"
     brow = t[t["courbe"] == "Base"].iloc[0]

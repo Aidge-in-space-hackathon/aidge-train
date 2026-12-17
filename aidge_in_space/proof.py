@@ -205,7 +205,7 @@ def proof_table(agg, floor=QUALITY_FLOOR_DB):
                    f"bpp à {floor:g} dB, hors en-tête": payload,
                    f"bpp à {floor:g} dB, fichier complet": full if not math.isnan(full) else missed,
                    f"taux à {floor:g} dB": compression_ratio(mode, fb) if not math.isnan(fb) else "-",
-                   "débit utilisé": bench.RATE_LABELS[used]}
+                   "débit utilisé": bench.rate_note(camp)}
             base = base_model_key(codec)
             for ref_key, ref_name in ((CLASSIC_REFERENCE, "JPEG 2000"), (base, "modèle de base")):
                 for metric, q in QUALITIES.items():
@@ -332,7 +332,7 @@ def minimal_rate_table(agg, metric="psnr", floor=None):
     rows, verdicts = [], []
     for campagne, camp in agg.groupby("campagne", sort=False):
         used = bench.rate_column(camp)
-        used_label = bench.RATE_LABELS[used] + (" (repli)" if used == "bpp" else "")
+        used_label = bench.rate_note(camp)
         by_codec = {k: g.assign(bpp=g[used], bpp_fichier=g["bpp"]) for k, g in camp.groupby("codec", sort=False)}
         recs = []
         for codec, g in by_codec.items():
@@ -367,7 +367,7 @@ def minimal_rate_table(agg, metric="psnr", floor=None):
         if recs and recs[0][0]["rate"] == recs[0][0]["rate"]:
             win = recs[0][0]
             recs[0][1]["série"] = "★ " + win["label"]
-            verdicts.append(_verdict(campagne, win, name, floor, unit) + f" Débit {used_label}.")
+            verdicts.append(_verdict(campagne, win, name, floor, unit) + f" Débit : {used_label}.")
         else:
             verdicts.append(f"**{campagne}** : aucune série n'atteint {floor:g} {unit} de {name}.")
         rows += [r for _, r in recs]

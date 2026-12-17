@@ -5,6 +5,7 @@ from PIL import Image
 
 from aidge_in_space import config, splits, ui_training as ui
 from aidge_in_space.jobs import JobStore
+from aidge_in_space.training import FinetuneConfig
 from aidge_in_space.training import augment as aug
 from aidge_in_space.training.config import ConfigError
 
@@ -54,16 +55,43 @@ def test_masquage_par_mode():
     assert all(0 < ui.strength_step(t) <= 1 for t in aug.TECHNIQUES if t.has_strength)
 
 
+def test_refaire_avec_augmentation(dataset, tmp_path):
+    store = JobStore(tmp_path / "runs.sqlite")
+    args = (store, "n", "", ui.AUTO_SPLIT, "rgb", "factorized", 1, [], 10, 2, 1e-4, 64, 4, 1)
+    custom = {**aug.default_augment(), "factor": 10, "noise": {"on": True, "p": 0.4, "strength": 6.0}}
+    (jid,) = ui.launch_jobs(*args, dataset="lune", augment=custom)
+    d = ui.duplicate_config(store, jid)
+    assert d["augment"] == custom
+    values = ui.augment_form_values(d["augment"])
+    assert values[0] == 10 and ui.augment_from_form(values[0], values[1:]) == custom
+    # un job enregistré avant l'augmentation garde son comportement d'alors : miroirs seulement
+    cfg = FinetuneConfig.from_job(store.get(jid).config).to_job()
+    del cfg["augment"]
+    old = store.submit(cfg)
+    assert ui.duplicate_config(store, old)["augment"] == aug.legacy_augment()
+    assert len(ui.augment_form_values({})) == 1 + sum(3 if t.has_strength else 2 for t in aug.TECHNIQUES)
+
+
+def test_visibilite_initiale_en_gris():
+    keys = [t.key for t in aug.TECHNIQUES]
+    shown = dict(zip(keys, ui.augment_visibility("gris")))    # le mode du formulaire au départ
+    assert shown["gamma"] and not shown["saturation"] and not shown["hue"]
+
+
 def test_resume_d_epoque(dataset):
     assert ui.count_train_images(ui.AUTO_SPLIT, "lune") == 10          # 12 images moins validation et test
+    assert ui.train_bank_info(ui.AUTO_SPLIT, "lune") == (10, False)
+    assert ui.train_bank_info(ui.AUTO_SPLIT, None) is None
     assert ui.count_train_images(ui.AUTO_SPLIT, None) is None
     assert ui.count_train_images("splits/absent.json", "lune") is None
     path = splits.splits_dir() / "viveris.json"
     assert ui.count_train_images(str(path.relative_to(config.ROOT)), None) is None    # images absentes du disque
-    text = ui.epoch_text(10, 3, 60, 5)
-    assert text == aug.epoch_summary(10, 3, 60, 5)["text"] and "30 exemples" in text
-    assert "inconnu" in ui.epoch_text(None, 3, 60, 5)
-    assert "indisponible" in ui.epoch_text(10, 3, None, 5)
+    for info in ((10, False), (10, True), (9584, True)):
+        for patches in (8, 8000):
+            bank = aug.bank_size(info[0], patches, info[1])
+            assert ui.epoch_text(info, 3, 60, 5, patches) == aug.epoch_summary(bank, 3, 60, 5)["text"]
+    assert "inconnu" in ui.epoch_text(None, 3, 60, 5, 8)
+    assert "indisponible" in ui.epoch_text((10, False), 3, None, 5, 8)
 
 
 def test_apercu(dataset):

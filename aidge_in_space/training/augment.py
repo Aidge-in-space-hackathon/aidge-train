@@ -218,10 +218,28 @@ def describe(augment: dict, mode: str) -> str:
     return ", ".join(parts) if parts else "aucune transformation"
 
 
+def bank_size(n_images: int, n_patches: int, tile_split: bool) -> int:
+    """! @brief Taille de la banque de patchs que construit la boucle (loop.build_patch_bank).
+
+    Des tuiles (images dont les deux côtés sont au plus le crop, par exemple 64 x 64 avec un crop de 64) donnent
+    chacune exactement un patch, toutes gardées même au-delà de @p n_patches : la banque compte @p n_images
+    patchs. Sinon elle compte @p n_patches patchs, répartis entre les images. Ne tient compte ni des images
+    illisibles, écartées à l'extraction, ni du plafond mémoire config.MAX_BANK_BYTES (2 Gio, environ 174 000
+    tuiles RGB de 64 px), au-delà duquel les tuiles sont à leur tour tirées au hasard.
+    @param n_images    Images d'entraînement du split.
+    @param n_patches   Champ @c n_patches de la configuration.
+    @param tile_split  Vrai si toutes les images d'entraînement sont des tuiles (loop.all_tiles).
+    @return Nombre de patchs de la banque, premier argument de epoch_summary().
+    """
+    return max(0, int(n_images)) if tile_split else max(0, int(n_patches))
+
+
 def epoch_summary(n_images: int, factor: int, steps: int, batch_size: int) -> dict:
     """! @brief Taille d'une époque et nombre d'époques d'un entraînement.
 
-    @param n_images    Patchs de la banque (une tuile par image pour des images de la taille du crop).
+    Le facteur ne change que la longueur d'une époque : la durée de l'entraînement est fixée par les pas.
+    @param n_images    Taille de la banque de patchs (bank_size(), ou len(banque) dans la boucle), pas le
+                       nombre d'images du split : les deux ne coïncident que pour un jeu de tuiles.
     @param factor      Facteur d'époque (augment["factor"]).
     @param steps       Nombre de pas.
     @param batch_size  Exemples par pas.
@@ -232,8 +250,8 @@ def epoch_summary(n_images: int, factor: int, steps: int, batch_size: int) -> di
     per_epoch = max(0, int(n_images)) * max(1, int(factor))
     seen = max(0, int(steps)) * max(0, int(batch_size))
     epochs = seen / per_epoch if per_epoch else 0.0
-    text = (f"Époque : {n_images} images x {factor} = {per_epoch} exemples ; {steps} pas x {batch_size} = "
-            f"{seen} exemples vus, soit {epochs:.2f} époque(s).")
+    text = (f"Une époque = {n_images} patchs x {factor} = {per_epoch} exemples ; l'entraînement reste de "
+            f"{steps} pas x {batch_size} = {seen} exemples ({epochs:.2f} époque(s)), quel que soit le facteur.")
     return {"examples_per_epoch": per_epoch, "examples_seen": seen, "epochs": epochs, "text": text}
 
 
@@ -348,7 +366,9 @@ def augment_batch(x, augment: dict, mode: str, generator):
     pas les tirages des autres. Seul le bruit gaussien tire ensuite un tenseur entier, s'il est actif. Les tirages
     se font sur CPU puis sont copiés sur le device du lot : le résultat ne dépend pas du device.
     Miroirs et quarts de tour sont exacts (permutation de pixels). Sur un lot non carré, un quart de tour devient
-    un demi-tour (la forme du lot ne peut pas changer). Le résultat est écrêté dans [0, 1].
+    un demi-tour (la forme du lot ne peut pas changer) ; la rotation libre tient compte du rapport H / W.
+    Chaque étape de couleur (luminosité, contraste, saturation, teinte) est écrêtée dans [0, 1], comme dans
+    torchvision, ainsi que le résultat final.
     @param x          Lot float B x C x H x W dans [0, 1] (non modifié).
     @param augment    Réglage normalisé (validate_augment()).
     @param mode       @c "gris" ou @c "rgb" : saturation et teinte sont ignorées en gris, gamma en RGB.
@@ -406,7 +426,10 @@ def augment_batch(x, augment: dict, mode: str, generator):
             if key == "rotate":
                 a = (-s + 2 * s * draws[key][1][sel_cpu]) * math.pi / 180
                 cos, sin = torch.cos(a), torch.sin(a)
-                theta[:, 0, 0], theta[:, 0, 1], theta[:, 1, 0], theta[:, 1, 1] = cos, -sin, sin, cos
+                # coordonnées normalisées par W en x et par H en y : rotation en pixels, donc sans
+                # déformation sur un lot non carré
+                theta[:, 0, 0], theta[:, 0, 1] = cos, -sin * H / W
+                theta[:, 1, 0], theta[:, 1, 1] = sin * W / H, cos
             else:
                 scale = 1 - s * draws[key][1][sel_cpu]                 # côté gardé, en fraction
                 theta[:, 0, 0] = theta[:, 1, 1] = scale
@@ -418,18 +441,18 @@ def augment_batch(x, augment: dict, mode: str, generator):
     if "brightness" in on:
         s = augment["brightness"]["strength"]
         f = torch.where(chosen("brightness").to(dev), u("brightness", 1, 1 - s, 1 + s), torch.ones(B, device=dev))
-        x = x * bcast(f)
+        x = (x * bcast(f)).clamp_(0, 1)          # écrêtage après chaque étape de couleur, comme torchvision
     if "contrast" in on:
         s = augment["contrast"]["strength"]
         f = torch.where(chosen("contrast").to(dev), u("contrast", 1, 1 - s, 1 + s), torch.ones(B, device=dev))
         gray = _luma(x) if C == 3 else x
         mean = gray.mean(dim=(1, 2, 3), keepdim=True)
-        x = (x - mean) * bcast(f) + mean
+        x = ((x - mean) * bcast(f) + mean).clamp_(0, 1)
     if "saturation" in on and C == 3:
         s = augment["saturation"]["strength"]
         f = torch.where(chosen("saturation").to(dev), u("saturation", 1, 1 - s, 1 + s), torch.ones(B, device=dev))
         gray = _luma(x)
-        x = (x - gray) * bcast(f) + gray
+        x = ((x - gray) * bcast(f) + gray).clamp_(0, 1)
     if "hue" in on and C == 3:
         s = augment["hue"]["strength"]
         h = torch.where(chosen("hue").to(dev), u("hue", 1, -s, s), torch.zeros(B, device=dev))
@@ -441,7 +464,7 @@ def augment_batch(x, augment: dict, mode: str, generator):
         cos, sin = bcast(torch.cos(a)), bcast(torch.sin(a))
         i, q = yiq[:, 1:2], yiq[:, 2:3]
         yiq = torch.cat([yiq[:, 0:1], i * cos - q * sin, i * sin + q * cos], dim=1)
-        x = torch.einsum("ij,bjhw->bihw", yiq2rgb, yiq)
+        x = torch.einsum("ij,bjhw->bihw", yiq2rgb, yiq).clamp_(0, 1)
     if "gamma" in on and C == 1:
         s = augment["gamma"]["strength"]
         g = torch.where(chosen("gamma").to(dev), 2 ** u("gamma", 1, -s, s), torch.ones(B, device=dev))

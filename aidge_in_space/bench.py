@@ -40,6 +40,21 @@ def rate_column(points):
     return "bpp_hors_entete" if ok else "bpp"
 
 
+def rate_note(points):
+    """! @brief Texte qui dit quel débit est comparé et, en cas de repli, quels codecs en sont la cause.
+
+    @param points  Mesures ou points agrégés (voir rate_column()).
+    @return @c "hors en-tête", ou « repli sur le fichier complet : <codecs> sans mesure hors en-tête ».
+    """
+    used = rate_column(points)
+    if used == "bpp_hors_entete":
+        return RATE_LABELS[used]
+    if "bpp_hors_entete" not in points:
+        return "repli sur le fichier complet : campagne sans la colonne hors en-tête"
+    names = points.loc[points["bpp_hors_entete"].isna(), "codec_label" if "codec_label" in points else "codec"]
+    return f"repli sur le fichier complet : {', '.join(sorted(set(names)))} sans mesure hors en-tête"
+
+
 def pick_levels(levels, n):
     """! @brief n niveaux répartis régulièrement, extrêmes compris (tous s'il y en a moins).
 
@@ -68,7 +83,7 @@ def evaluate(codec, img, level, mode, backend="torch", real_rate=True):
     H, W = img.shape[:2]
     row = {
         "codec": codec.key, "codec_label": codec.label, "famille": codec.family,
-        "niveau": str(level.value), "niveau_label": level.label, "mode": mode,
+        "niveau": str(level.value), "niveau_label": res.level_label or level.label, "mode": mode,
         "moteur": use_backend or "-", "débit": res.rate_kind, "H": H, "W": W,
         "bits": res.bits, "bpp": res.bits / (H * W), "taux": img.size * 8 / res.bits,
         "bpp_hors_entete": np.nan if res.payload_bits is None else res.payload_bits / (H * W),
@@ -264,7 +279,7 @@ def bd_table(agg, reference, metric="psnr"):
                      "bpp min": g["bpp"].min(), "bpp max": g["bpp"].max(),
                      f"BD-rate vs {reference} (%)": 0.0 if courbe == reference else
                      bd_rate(ref["bpp"], ref[metric], g["bpp"], g[metric]),
-                     "débit utilisé": RATE_LABELS[used]})
+                     "débit utilisé": rate_note(agg)})
     return pd.DataFrame(rows)
 
 

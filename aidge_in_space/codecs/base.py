@@ -50,6 +50,8 @@ class Result:
     info: dict = field(default_factory=dict)
     ## Taille du flux sans ses en-têtes, en bits ; None si le codec ne sait pas la mesurer.
     payload_bits: float = None
+    ## Libellé du niveau s'il diffère de Level.label pour cette image (ex. cible hors en-tête) ; None sinon.
+    level_label: str = None
 
 
 class Codec:

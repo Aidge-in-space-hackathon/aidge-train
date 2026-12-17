@@ -1,6 +1,7 @@
 """! @brief Jeu Viveris : split par source, installation (snapshot_download simulé, sans réseau) et formulaire."""
 import io
 import json
+import types
 from pathlib import Path
 
 import huggingface_hub
@@ -95,6 +96,26 @@ def test_echec_sans_fuite_du_jeton(env, monkeypatch, kind, match):
     with pytest.raises(ValueError, match=match) as err:
         ui.install_catalog_dataset("viveris")
     assert TOKEN not in str(err.value) and err.value.__suppress_context__
+    assert list(config.TRAIN_DIR.iterdir()) == []
+
+
+@pytest.mark.parametrize("status,match", [(401, "Accès refusé"), (403, "Accès refusé"), (500, "reprendra")])
+def test_echec_par_code_http(env, monkeypatch, status, match):
+    class HttpError(Exception):
+        """Erreur HTTP à la manière de huggingface_hub : une réponse avec son code."""
+
+        def __init__(self, message):
+            super().__init__(message)
+            self.response = types.SimpleNamespace(status_code=status)
+
+    def fail(**kw):
+        """! @brief Échec simulé dont le texte contient le jeton."""
+        raise HttpError(f"{status} pour {kw['token']}")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fail)
+    with pytest.raises(ValueError, match=match) as err:
+        ui.install_catalog_dataset("viveris")
+    assert TOKEN not in str(err.value) and "pour" not in str(err.value)
     assert list(config.TRAIN_DIR.iterdir()) == []
 
 

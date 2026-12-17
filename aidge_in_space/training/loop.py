@@ -34,7 +34,8 @@ from ..nn import SCALE_BOUND, gaussian_likelihood, lower_bound
 from ..splits import load_split, split_images, validate_split
 from .adapt import (build_model, checkpoint_arch, coding_for, model_from_checkpoint, pretrained_model,
                     purge_caches, to_gray)
-from .augment import augment_batch, batch_indices, describe, epoch_summary, step_generator
+from .augment import (augment_batch, bank_size, batch_indices, describe, epoch_summary, legacy_augment,
+                      step_generator, validate_augment)
 from .config import ConfigError, FinetuneConfig, resolve_path
 from .imaging import to_8bit
 
@@ -412,8 +413,9 @@ def build_patch_bank(paths_: list, n_patches: int, crop: int, in_ch: int, device
     @param in_ch            1 (gris) ou 3 (RGB).
     @param device           Device de la banque.
     @param seed             Graine de tous les tirages (défaut : générateur global de random).
-    @param stats            Si fourni, reçoit le nombre d'images converties dans @c stats["converted"] et
-                            l'avertissement 16 bits est laissé à l'appelant ; sinon il est écrit ici.
+    @param stats            Si fourni, reçoit le nombre d'images converties dans @c stats["converted"] (et
+                            l'avertissement 16 bits est laissé à l'appelant ; sinon il est écrit ici), et dans
+                            @c stats["tiles"] si toutes les images extraites étaient des tuiles.
     @param keep_all_tiles   Garde toutes les tuiles même au-delà de @p n_patches (faux pour un aperçu).
     @param quiet            N'écrit pas la ligne de bilan (aperçu de l'interface).
     @return Tenseur uint8 (n, C, crop, crop) sur @p device.
@@ -432,7 +434,7 @@ def build_patch_bank(paths_: list, n_patches: int, crop: int, in_ch: int, device
         else:
             paths_ = rng.sample(list(paths_), n_patches)
     base, extra = divmod(n_patches, len(paths_))     # répartition exacte : n_patches au total, jamais plus
-    converted = 0
+    converted = readable = n_tiles = 0
     patches, t0 = [], time.time()
     for i, p in enumerate(paths_):
         try:
@@ -454,8 +456,10 @@ def build_patch_bank(paths_: list, n_patches: int, crop: int, in_ch: int, device
         arr = arr[None] if arr.ndim == 2 else arr.transpose(2, 0, 1)
         H, W = arr.shape[1:]
         count = base + (i < extra)
+        readable += 1
         if H == crop and W == crop:                  # tuile : tous ses recadrages sont identiques, un seul patch
             count = min(count, 1)
+            n_tiles += 1
         for _ in range(count):
             y0, x0 = rng.randint(0, H - crop), rng.randint(0, W - crop)
             patches.append(arr[:, y0:y0 + crop, x0:x0 + crop].copy())
@@ -463,6 +467,7 @@ def build_patch_bank(paths_: list, n_patches: int, crop: int, in_ch: int, device
         raise ConfigError("aucune image d'entraînement lisible")
     if stats is not None:
         stats["converted"] = stats.get("converted", 0) + converted
+        stats["tiles"] = n_tiles == readable          # toutes les images extraites étaient des tuiles
     else:
         _warn_16bit(converted)
     bank = torch.from_numpy(np.stack(patches)).to(device)
@@ -697,6 +702,20 @@ def load_checkpoint(path: Path, map_location="cpu") -> dict:
     return torch.load(path, map_location=map_location, weights_only=True)
 
 
+def checkpoint_augment(path) -> dict | None:
+    """! @brief Augmentation avec laquelle un checkpoint existant a été entraîné, pour reprendre sans la changer.
+
+    @param path  Checkpoint (absent : None).
+    @return Le réglage @c cfg["augment"] du checkpoint, normalisé ; augment.legacy_augment() (miroirs seulement)
+            pour un checkpoint écrit avant l'augmentation ; None si le fichier n'existe pas.
+    @throws ConfigError si le réglage du checkpoint est invalide.
+    """
+    if not Path(path).exists():
+        return None
+    cfg = load_checkpoint(path).get("cfg") or {}
+    return validate_augment(cfg["augment"]) if "augment" in cfg else legacy_augment()
+
+
 def _read_ref(gitdir: Path, ref: str) -> str:
     """! @brief Empreinte d'une référence Git (fichier de la référence, puis packed-refs), ou chaîne vide.
 
@@ -840,6 +859,10 @@ def train(cfg: FinetuneConfig, ckpt_path: Path, *, run_info: dict | None = None,
     _warn_16bit(stats16["converted"])
     factor = cfg.augment["factor"]
     _say(f"Augmentation (lots d'entraînement seulement) : {describe(cfg.augment, cfg.mode)}")
+    expected = bank_size(len(train_paths), cfg.n_patches, stats16["tiles"])   # ce qu'annonce l'interface
+    if expected != len(bank):
+        _say(f"ATTENTION : banque de {len(bank)} patchs au lieu des {expected} annoncés (images illisibles "
+             f"ou plafond mémoire) : les époques suivent la banque réelle.")
     _say(epoch_summary(len(bank), factor, cfg.steps, cfg.batch_size)["text"])
 
     if ck is None:

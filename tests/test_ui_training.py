@@ -547,7 +547,8 @@ def test_duplicate_config(store, train_dir):
     assert d["name"] == "lune (copie)" and d["author"] == "Bob" and d["split"].endswith("lune-gris.json")
     assert d["mode"] == "gris" and d["preset"] == "Personnalisé" and d["lambdas"] == [0.0035]
     assert d["base"] == "hyperprior" and d["quality"] == 2 and d["steps"] == 100 and d["crop"] == 64
-    assert set(ui.FORM_KEYS) == set(d)
+    assert set(ui.FORM_KEYS) | {"augment"} == set(d)
+    assert d["augment"] == ui.aug.default_augment()
     with pytest.raises(KeyError):
         ui.duplicate_config(store, 999)
     old = store.submit({"name": "v1", "author": "", "in_ch": 1, "N": 128, "lmbda": 2048, "steps": 10})

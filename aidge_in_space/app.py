@@ -648,7 +648,9 @@ class MonCodec(Codec):
         return [Level(q, f"qualité {q}") for q in (10, 50, 90)]
     def run(self, img, level, mode, backend=None, real_rate=True):
         ...                                # compresser puis décompresser img (uint8)
-        return Result(recon, n_bits, "réel", {"encodage": t_enc, "décodage": t_dec})
+        # dernier argument : taille du flux SANS en-tête (bits), pour la colonne bpp_hors_entete ; None si inconnue
+        # (la preuve compare alors tout le monde sur le fichier complet, et le dit)
+        return Result(recon, n_bits, "réel", {"encodage": t_enc, "décodage": t_dec}, {}, payload_bits)
 
 def codecs():
     return [MonCodec()]

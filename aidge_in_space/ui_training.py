@@ -9,6 +9,7 @@ et docs/conception_finetuning.md, § 8 (les jobs sont des fine-tunings bmshj2018
 Les actions sur un job (cancel_job, requeue_job, job_action, job_choices, worker_banner) servent aussi à l'onglet
 5 (aidge_in_space.ui_optim) : elles tiennent compte du type du job (@c train ou @c optim).
 """
+import copy
 import functools
 import http.client
 import math
@@ -799,6 +800,22 @@ def augment_from_form(factor, values) -> dict:
     return out
 
 
+def augment_form_values(augment) -> list:
+    """! @brief Valeurs des champs d'augmentation du formulaire pour un dictionnaire (inverse d'augment_from_form()).
+
+    @param augment  Dictionnaire d'augmentation (validé ou non).
+    @return Liste à plat : facteur, puis case, probabilité et (si la technique en a une) intensité de chaque
+            technique, dans l'ordre des composants @c t_factor et @c aug_inputs. Une technique absente prend
+            son réglage par défaut.
+    """
+    full = aug.validate_augment(augment)
+    out = [full["factor"]]
+    for t in aug.TECHNIQUES:
+        e = full[t.key]
+        out += [e["on"], e["p"]] + ([e["strength"]] if t.has_strength else [])
+    return out
+
+
 def augment_visibility(mode) -> list:
     """! @brief Techniques affichées pour un mode d'image.
 
@@ -806,6 +823,20 @@ def augment_visibility(mode) -> list:
     @return Un booléen par technique de aug.TECHNIQUES : vrai si elle s'applique dans ce mode.
     """
     return [mode in t.modes for t in aug.TECHNIQUES]
+
+
+def train_bank_info(split, dataset=None, train_dir=None):
+    """! @brief Images d'entraînement d'un split et indication « tuiles », pour calculer la banque de patchs.
+
+    Une image de la taille des morceaux ne donne qu'un patch : le split le garantit quand il borne la taille des
+    morceaux (@c crop non nul, comme Viveris). Les images d'autres jeux ne sont pas ouvertes pour le vérifier.
+    @param split      Valeur du menu Split (fichier, ou AUTO_SPLIT).
+    @param dataset    Jeu d'images, utile au split automatique.
+    @param train_dir  Dossier des jeux ; None : config.TRAIN_DIR.
+    @return Couple (nombre d'images, vrai si ce sont des tuiles), ou None si le split ne peut pas être résolu.
+    """
+    n = count_train_images(split, dataset, train_dir)
+    return None if n is None else (n, bool(split_crop(split, dataset)))
 
 
 def count_train_images(split, dataset=None, train_dir=None):
@@ -835,19 +866,21 @@ def count_train_images(split, dataset=None, train_dir=None):
     return n or None
 
 
-def epoch_text(n_images, factor, steps, batch_size) -> str:
-    """! @brief Phrase du nombre d'exemples d'entraînement effectif (aug.epoch_summary), ou « inconnu ».
+def epoch_text(info, factor, steps, batch_size, n_patches) -> str:
+    """! @brief Phrase d'époque (aug.epoch_summary) sur la banque réelle (aug.bank_size), ou « inconnu ».
 
-    @param n_images    Images d'entraînement (count_train_images()), ou None.
+    @param info        Couple de train_bank_info(), ou None.
     @param factor      Facteur d'augmentation.
     @param steps       Nombre de pas.
     @param batch_size  Taille du lot.
+    @param n_patches   Nombre de morceaux gardés en mémoire.
     @return Texte pour le formulaire.
     """
-    if n_images is None:
+    if info is None:
         return "Exemples d'entraînement par époque : inconnu (choisissez un jeu d'images et un split)."
     try:
-        return aug.epoch_summary(n_images, factor, steps, batch_size)["text"]
+        bank = aug.bank_size(info[0], int(n_patches), info[1])
+        return aug.epoch_summary(bank, factor, steps, batch_size)["text"]
     except (TypeError, ValueError):
         return "Résumé de l'époque indisponible pour ces réglages."
 
@@ -1304,7 +1337,8 @@ def duplicate_config(store, job_id):
     @param store   JobStore.
     @param job_id  Identifiant du job.
     @return Dictionnaire @c name (« nom (copie) »), @c author, @c split, @c mode, @c preset, @c base, @c quality,
-            @c lambdas, @c steps, @c batch_size, @c lr, @c crop, @c n_patches, @c seed, @c init_from.
+            @c lambdas, @c steps, @c batch_size, @c lr, @c crop, @c n_patches, @c seed, @c init_from, et @c augment
+            (celui du job ; @c legacy_augment() pour un job enregistré avant l'augmentation).
     @throws KeyError si le job est inconnu.
     @throws ValueError si le job est une optimisation Aidge, ou un ancien entraînement Ballé 2017 (historique).
     """
@@ -1318,7 +1352,7 @@ def duplicate_config(store, job_id):
     return {"name": f"{job.name} (copie)", "author": job.author, "split": c.split, "mode": c.mode,
             "preset": CUSTOM_PRESET, "base": c.base, "quality": c.quality, "lambdas": [c.effective_lmbda],
             "steps": c.steps, "batch_size": c.batch_size, "lr": c.lr, "crop": c.crop, "n_patches": c.n_patches,
-            "seed": c.seed, "init_from": c.init_from or None}
+            "seed": c.seed, "init_from": c.init_from or None, "augment": copy.deepcopy(c.augment)}
 
 
 def worker_banner(store, kind="train"):
@@ -1470,7 +1504,7 @@ def build_tabs(store=None, tabs=None):
     sp_choices = form_split_choices()
     first = {**FORM_DEFAULTS, **preset_values(next(iter(PRESET_CHOICES)))}
     limit0 = split_crop(AUTO_SPLIT, ds_names[0] if ds_names else None)
-    count0 = count_train_images(AUTO_SPLIT, ds_names[0] if ds_names else None)
+    count0 = train_bank_info(AUTO_SPLIT, ds_names[0] if ds_names else None)
     if limit0:
         first["crop"] = limit0
     nav = [tabs] if tabs is not None else []
@@ -1556,9 +1590,12 @@ def build_tabs(store=None, tabs=None):
                     with gr.Row():
                         t_factor = gr.Number(value=aug.DEFAULT_FACTOR, precision=0, minimum=aug.FACTOR_MIN,
                                              maximum=aug.FACTOR_MAX, label="Facteur d'augmentation",
-                                             info=f"De {aug.FACTOR_MIN} à {aug.FACTOR_MAX} : chaque image est vue ce "
-                                             "nombre de fois par époque, avec un tirage différent.")
-                        t_epoch = gr.Markdown(epoch_text(count0, aug.DEFAULT_FACTOR, first["steps"], first["batch_size"]))
+                                             info=f"De {aug.FACTOR_MIN} à {aug.FACTOR_MAX}. Règle seulement la "
+                                             "longueur d'une époque (chaque image y est vue ce nombre de fois, avec un "
+                                             "tirage différent) : la durée de l'entraînement reste fixée par le "
+                                             "nombre de pas.")
+                        t_epoch = gr.Markdown(epoch_text(count0, aug.DEFAULT_FACTOR, first["steps"],
+                                                         first["batch_size"], first["n_patches"]))
                     t_count = gr.State(count0)
                     aug_inputs, aug_groups = [], []
                     for tech, d in ((t, aug.default_augment()[t.key]) for t in aug.TECHNIQUES):
@@ -1721,16 +1758,16 @@ def build_tabs(store=None, tabs=None):
     # ---- callbacks Augmentation
     # Images d'entraînement du split : recomptées quand le split ou le jeu change, pas à chaque frappe.
     def on_count(split, dataset):
-        return count_train_images(split, dataset)
+        return train_bank_info(split, dataset)
 
     # Exemples effectifs par époque, à partir du compte mémorisé.
-    def on_epoch(count, factor, steps, batch):
-        return epoch_text(count, factor, steps, batch)
+    def on_epoch(count, factor, steps, batch, patches):
+        return epoch_text(count, factor, steps, batch, patches)
 
-    epoch_args = (on_epoch, [t_count, t_factor, t_steps, t_batch], t_epoch)
+    epoch_args = (on_epoch, [t_count, t_factor, t_steps, t_batch, t_patches], t_epoch)
     for comp in (t_split, t_dataset):
         comp.change(on_count, [t_split, t_dataset], t_count, show_progress="hidden").then(*epoch_args, show_progress="hidden")
-    for comp in (t_factor, t_steps, t_batch):
+    for comp in (t_factor, t_steps, t_batch, t_patches):
         comp.change(*epoch_args, show_progress="hidden")
     # Techniques propres à un mode : masquées dans l'autre.
     t_mode.change(lambda m: [gr.update(visible=v) for v in augment_visibility(m)], t_mode, aug_groups,
@@ -1783,11 +1820,12 @@ def build_tabs(store=None, tabs=None):
         if vals["split"] not in names:
             gr.Warning(f"Le split « {vals['split']} » n'existe plus : choisissez-en un autre.")
         gr.Info("Configuration copiée dans l'onglet Fine-tuner.")
-        return _form_updates(vals, names) + go("entrainement")
+        return _form_updates(vals, names) + [gr.update(value=v) for v in augment_form_values(vals["augment"])] \
+            + go("entrainement")
 
     s_cancel.click(on_cancel, [s_pick, s_confirm], [s_msg, s_confirm])
     s_requeue.click(on_requeue, s_pick, s_msg)
-    s_dup.click(on_dup, s_pick, form + nav)
+    s_dup.click(on_dup, s_pick, form + [t_factor] + aug_inputs + nav)
 
     # Ouverture de l'onglet Fine-tuner : jeux et splits créés depuis une autre session.
     def on_train_tab(current, current_split):

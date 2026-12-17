@@ -9,6 +9,7 @@ import json
 import numpy as np
 import pytest
 import torch
+import yaml
 from PIL import Image
 
 from aidge_in_space import config, splits
@@ -231,10 +232,43 @@ def test_chaque_technique_agit_et_p_nul_ne_fait_rien(key):
     assert torch.equal(augment.augment_batch(x, only(key, p=0.0), mode, augment.step_generator(0, 2)), x)
 
 
-def test_rotation_libre_remplit_les_coins_par_reflexion():
-    x = torch.ones(2, 1, 64, 64) * 0.5
-    y = augment.augment_batch(x, only("rotate", strength=45), "gris", augment.step_generator(0, 1))
-    assert torch.allclose(y, x, atol=1e-5)                    # image uniforme : aucun coin noir
+def draws(seed, step, b):
+    """Tirages de augment_batch pour (seed, step) : quatre vecteurs par technique, dans l'ordre de TECHNIQUES."""
+    g = augment.step_generator(seed, step)
+    return {t.key: [torch.rand(b, generator=g) for _ in range(4)] for t in augment.TECHNIQUES}
+
+
+@pytest.mark.parametrize("h, w", [(48, 48), (32, 48), (48, 32)])
+def test_rotation_libre_fait_tourner_le_contenu(h, w):
+    """Dégradé linéaire : au centre, l'image tournée vaut exactement le dégradé tourné (en pixels, même non carré)."""
+    b, s, a_x, a_y = 3, 40.0, 0.004, 0.006
+    yc = torch.arange(h, dtype=torch.float32)[:, None] + 0.5 - h / 2
+    xc = torch.arange(w, dtype=torch.float32)[None, :] + 0.5 - w / 2
+    x = (0.5 + a_x * xc + a_y * yc).expand(b, 1, h, w).contiguous()
+    y = augment.augment_batch(x, only("rotate", strength=s), "gris", augment.step_generator(2, 7))
+    angles = (-s + 2 * s * draws(2, 7, b)["rotate"][1]) * np.pi / 180
+    inside = (xc ** 2 + yc ** 2).sqrt() < min(h, w) / 2 - 2
+    for i in range(b):
+        cos, sin = torch.cos(angles[i]), torch.sin(angles[i])
+        expected = 0.5 + a_x * (cos * xc - sin * yc) + a_y * (sin * xc + cos * yc)
+        assert torch.allclose(y[i, 0][inside], expected.expand(h, w)[inside], atol=1e-5)
+        assert not torch.allclose(y[i, 0][inside], x[i, 0][inside], atol=1e-3)   # le contenu a bien tourné
+    flat = augment.augment_batch(torch.full((2, 1, h, w), 0.5), only("rotate", strength=45), "gris",
+                                 augment.step_generator(0, 1))
+    assert torch.allclose(flat, torch.full_like(flat, 0.5), atol=1e-5)          # coins par réflexion, jamais noirs
+
+
+def test_couleurs_ecretees_a_chaque_etape():
+    """La moyenne du contraste est prise sur l'image déjà écrêtée par la luminosité (comme torchvision)."""
+    x = batch(3) * 0.5 + 0.5
+    aug = augment.validate_augment({**augment.no_augment(), "brightness": {"on": True, "p": 1.0, "strength": 1.0},
+                                    "contrast": {"on": True, "p": 1.0, "strength": 1.0}})
+    y = augment.augment_batch(x, aug, "rgb", augment.step_generator(4, 2))
+    d = draws(4, 2, len(x))
+    y1 = (x * (2 * d["brightness"][1]).view(-1, 1, 1, 1)).clamp(0, 1)
+    mean = (0.299 * y1[:, 0:1] + 0.587 * y1[:, 1:2] + 0.114 * y1[:, 2:3]).mean(dim=(1, 2, 3), keepdim=True)
+    expected = ((y1 - mean) * (2 * d["contrast"][1]).view(-1, 1, 1, 1) + mean).clamp(0, 1)
+    assert torch.allclose(y, expected, atol=1e-6)
 
 
 # --- époques --------------------------------------------------------------------------------
@@ -253,7 +287,22 @@ def test_epoque_sans_remise_et_resume():
     s = augment.epoch_summary(9584, 4, 20_000, 8)
     assert (s["examples_per_epoch"], s["examples_seen"]) == (38_336, 160_000)
     assert s["epochs"] == pytest.approx(160_000 / 38_336) and "9584" in s["text"]
+    assert "quel que soit le facteur" in s["text"] and "20000 pas" in s["text"]
+    assert augment.epoch_summary(9584, 8, 20_000, 8)["examples_seen"] == s["examples_seen"]   # même durée
     assert augment.epoch_summary(0, 1, 10, 8)["epochs"] == 0.0
+
+
+def test_taille_de_banque_annoncee_egale_a_la_banque_construite(tmp_path):
+    files = tiles(tmp_path / "t", 30)
+    stats = {}
+    bank = loop.build_patch_bank(files, 8, 64, 3, CPU, seed=0, stats=stats)
+    assert stats["tiles"] is True and augment.bank_size(30, 8, stats["tiles"]) == len(bank) == 30
+    assert augment.bank_size(5, 20, True) == len(loop.build_patch_bank(files[:5], 20, 64, 3, CPU, seed=0)) == 5
+    big = tiles(tmp_path / "g", 3, size=96)
+    stats = {}
+    bank = loop.build_patch_bank(big, 7, 64, 3, CPU, seed=0, stats=stats)
+    assert stats["tiles"] is False and augment.bank_size(3, 7, False) == len(bank) == 7
+    assert augment.bank_size(9584, 8000, loop.all_tiles(files, 64)) == 9584
 
 
 # --- données et boucle ----------------------------------------------------------------------
@@ -336,6 +385,37 @@ def test_reprise_rejoue_les_memes_lots(tile_split, tmp_path, monkeypatch):
     assert res.status == "cancelled" and res.step == 2
     loop.train(cfg, tmp_path / "b.pt", device=CPU)
     assert len(seen) == 4 and all(torch.equal(a, b) for a, b in zip(full, seen))
+
+
+def test_reprise_cli_d_un_yaml_sans_augment_garde_celle_du_checkpoint(tmp_path, monkeypatch):
+    from aidge_in_space import jobs
+    from aidge_in_space import train as train_cli
+    seen = []
+
+    def fake_train(cfg, ckpt, **kw):
+        seen.append(cfg)
+        return loop.TrainResult("done", cfg.steps, ckpt, {}, None)
+
+    monkeypatch.setattr(loop, "train", fake_train)
+    cfg = tiny(tmp_path)
+    old_yaml = cfg.to_dict()
+    del old_yaml["augment"]
+    path = tmp_path / "vieux.yaml"
+    path.write_text(yaml.safe_dump(old_yaml), encoding="utf-8")
+    out = tmp_path / "ck"
+    args = ["--config", str(path), "--out", str(out), "--device", "cpu"]
+    assert train_cli.main(args) == jobs.EXIT_DONE
+    assert seen[-1].augment == augment.default_augment()            # pas de checkpoint : nouveau run, défaut
+    out.mkdir()
+    ckpt = loop.checkpoint_path(cfg, None, out)
+    old_cfg = cfg.to_cfg_dict()
+    del old_cfg["augment"]
+    torch.save({"cfg": old_cfg}, ckpt)                               # checkpoint d'avant l'augmentation
+    assert train_cli.main(args) == jobs.EXIT_DONE and seen[-1].augment == augment.legacy_augment()
+    torch.save({"cfg": {**old_cfg, "augment": all_on(factor=3)}}, ckpt)
+    assert train_cli.main(args) == jobs.EXIT_DONE and seen[-1].augment == all_on(factor=3)
+    path.write_text(yaml.safe_dump({**old_yaml, "augment": augment.no_augment()}), encoding="utf-8")
+    assert train_cli.main(args) == jobs.EXIT_DONE and seen[-1].augment == augment.no_augment()   # clé explicite
 
 
 def test_apercu_memes_transformations_que_l_entrainement(tmp_path):
