@@ -1,11 +1,13 @@
 """! @brief Catalogue de jeux d'images publics, téléchargeables depuis l'onglet Entraîner.
 
 Chaque archive est identifiée par son empreinte SHA-256 : un fichier modifié à la source est refusé au lieu d'être
-installé. Les images ne sont pas redistribuées par ce dépôt : chaque jeu garde la licence de sa source.
+installé. Un jeu Hugging Face (repo_id) est épinglé par sa révision et installé par aidge_in_space.viveris. Les images ne sont pas redistribuées par ce dépôt : chaque jeu garde la licence de sa source.
 """
 import hashlib
 import urllib.request
 from dataclasses import dataclass
+
+from . import viveris
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,10 @@ class CatalogEntry:
     files: tuple = ()
     ## Mention de source et de citation demandée, affichée sous la fiche (vide si aucune).
     credit: str = ""
+    ## Dataset Hugging Face (url, sha256 et files de l'entrée vides) ; vide pour les autres jeux.
+    repo_id: str = ""
+    ## Révision épinglée du dataset Hugging Face (tient lieu d'empreinte).
+    revision: str = ""
 
 
 ## Prises PCAM retenues (Chang'e 3, rover Yutu) : (station, nom du fichier sans extension, SHA-256, taille en octets).
@@ -228,6 +234,18 @@ CATALOG = {e.key: e for e in (
                "Citation demandée : Chinese Academy of Sciences / China National Space Administration / "
                "The Science and Application Center for Moon and Deepspace Exploration (centre GRAS). "
                "Aucune licence explicite n'accompagne ces données."),
+    CatalogEntry(
+        key=viveris.TRAIN_SET,
+        label="Challenge : jeu Viveris (privé, jeton Hugging Face)",
+        description="Images fournies par Viveris / CNES pour le challenge : tuiles en couleur de 64 x 64 px. "
+                    "Entraînement et validation par source, test officiel rangé à part.",
+        license="Usage réservé au challenge, ne pas redistribuer",
+        source=f"https://huggingface.co/datasets/{viveris.REPO_ID}",
+        url="", sha256="", size_bytes=80_811_265, unpacked_mb=78,
+        n_images=viveris.N_TRAIN_FILES + viveris.N_TEST_FILES,
+        advice="La variable d'environnement HF_TOKEN est nécessaire. Le téléchargement de milliers de petits "
+               "fichiers prend environ 15 minutes et reprend après une coupure.",
+        repo_id=viveris.REPO_ID, revision=viveris.REVISION),
 )}
 ## En-tête User-Agent des téléchargements : Zenodo répond 403 à un « Mozilla/5.0 » seul.
 USER_AGENT = "aidge-train/1.0 (+https://github.com/Aidge-in-space-hackathon/aidge-train)"

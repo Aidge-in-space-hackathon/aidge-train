@@ -33,7 +33,10 @@ LITELLM_MASTER_KEY=sk-...        # clé au choix, partagée par le proxy LiteLLM
 NVIDIA_NIM_API_KEY=...
 GROQ_API_KEY=...
 VOYAGE_API_KEY=...               # facultative : sans elle, recherche locale seulement
+HF_TOKEN=hf_...                  # facultatif : jeu privé Viveris (voir plus bas)
 ```
+
+`HF_TOKEN` est un jeton Hugging Face en lecture seule, d'un compte autorisé à lire le dataset privé Viveris, idéalement limité à ce seul dataset. Il est transmis aux services `app` et `worker` ; sans lui, tout fonctionne sauf l'installation du jeu « viveris » depuis « Ajouter des images ». En local, le définir dans `.env` ou dans l'environnement. Ne jamais l'écrire dans le dépôt, qui est public. L'installation prend environ 15 minutes ; le train est rangé dans `data/train/viveris/`, le test officiel dans `data/viveris-test/`, et les fichiers en cours de téléchargement dans `outputs/telechargements/`, ce qui permet de reprendre après une coupure.
 
 Le service `litellm` n'est publié sur aucun port. L'interface étant exposée sur le réseau, la bulle reste désactivée tant que `.env` ne contient pas `AIDGE_ASSISTANT_TRUSTED_AUTH=1`, qui atteste qu'Authelia protège l'accès : sans authentification, n'importe qui joignant l'interface consommerait les quotas d'API. L'index de l'assistant est construit au premier démarrage, en arrière-plan, dans le volume `aidge-train-prod_cache` : il est gardé d'une version à l'autre.
 

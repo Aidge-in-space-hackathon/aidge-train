@@ -48,6 +48,10 @@ class Result:
     timings: dict = field(default_factory=dict)
     ## Informations complémentaires affichées telles quelles (forme du latent, vérification du décodage...).
     info: dict = field(default_factory=dict)
+    ## Taille du flux sans ses en-têtes, en bits ; None si le codec ne sait pas la mesurer.
+    payload_bits: float = None
+    ## Libellé du niveau s'il diffère de Level.label pour cette image (ex. cible hors en-tête) ; None sinon.
+    level_label: str = None
 
 
 class Codec:
@@ -85,6 +89,15 @@ class Codec:
         @return Liste de Level.
         """
         raise NotImplementedError
+
+    def levels_for(self, mode, pixels):
+        """! @brief Niveaux d'une campagne, selon la taille de ses images.
+
+        @param mode    @c "gris" ou @c "rgb".
+        @param pixels  Nombre de pixels de la plus grande image mesurée.
+        @return Liste de Level ; par défaut levels(mode).
+        """
+        return self.levels(mode)
 
     def run(self, img, level, mode, backend="torch", real_rate=True):
         """! @brief Compresse puis décompresse une image.
@@ -264,12 +277,13 @@ class LearnedCodec(Codec):
             if real_rate:
                 stream = struct.pack(HEADER, MAGIC, VERSION, H, W, model.in_ch) + enc["data"]
                 bits = 8 * len(stream)
+                payload_bits = 8 * (len(enc["data"]) - self.coding.framing_bytes)
                 y_hat = self.decode_latents(model, stream)
                 info["décodage exact"] = bool(torch.equal(y_hat, enc["y_hat"]))
                 info["échappements"] = enc["n_esc"]
                 info["bits estimés"] = round(enc["est_bits"])
             else:
-                bits = enc["est_bits"]
+                bits = payload_bits = enc["est_bits"]           # une estimation n'a pas d'en-tête
                 y_hat = enc["y_hat"]
             x_hat = self._synthesize(model, y_hat)[..., :H, :W]
             t_decoding = time.perf_counter() - t0
@@ -279,7 +293,7 @@ class LearnedCodec(Codec):
         timings = {"encodage": t_analysis + t_coding, "analyse": t_analysis, "décodage": t_decoding}
         if "t_entropie" in enc:                       # absente d'un LatentCoding qui ne la mesure pas
             timings["codage entropique"] = enc["t_entropie"]
-        return Result(from_tensor(x_hat, mode), bits, "réel" if real_rate else "estimé", timings, info)
+        return Result(from_tensor(x_hat, mode), bits, "réel" if real_rate else "estimé", timings, info, payload_bits)
 
     def decode_latents(self, model, stream):
         """! @brief Relit l'en-tête d'un flux de run() puis décode ses latents.

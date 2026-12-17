@@ -8,6 +8,7 @@ Le contrat est dans docs/conception_finetuning.md (§ 6 et § 7) ; reprise, arr�
 dans docs/conception_entrainement.md (§ 2.3.1, 2.3.2 et 2.4).
 """
 import copy
+import dataclasses
 import math
 import os
 import random
@@ -16,7 +17,7 @@ import struct
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 import numpy as np
@@ -33,6 +34,8 @@ from ..nn import SCALE_BOUND, gaussian_likelihood, lower_bound
 from ..splits import load_split, split_images, validate_split
 from .adapt import (build_model, checkpoint_arch, coding_for, model_from_checkpoint, pretrained_model,
                     purge_caches, to_gray)
+from .augment import (augment_batch, bank_size, batch_indices, describe, epoch_summary, legacy_augment,
+                      step_generator, validate_augment)
 from .config import ConfigError, FinetuneConfig, resolve_path
 from .imaging import to_8bit
 
@@ -46,8 +49,12 @@ HISTORY_KEYS = ("step", "loss", "bpp", "psnr", "aux", "eval_step", "eval_psnr", 
 REPLACE_RETRIES, REPLACE_DELAY_S = 10, 0.5
 ## Champs de cfg qui doivent être identiques à ceux du checkpoint repris.
 RESUME_KEYS = ("base", "quality", "mode", "lmbda", "init_from", "N", "M")
-## Nombre maximal d'images de validation évaluées (les premières, triées) : borne le temps de chaque évaluation.
+## Nombre d'images de validation évaluées quand le split a moins d'entrées de validation (échantillon réparti).
 MAX_VAL_IMAGES = 24
+## Plafond d'images de validation : une par entrée de validation du split jusqu'à ce nombre (borne le temps).
+MAX_VAL_GROUPS = 64
+## Mode d'un split valable en gris comme en RGB.
+ALL_MODES = "tous"
 ## Côté maximal de l'image du contrôle de bout en bout (recadrage centré) : borne la durée du codage.
 ROUNDTRIP_MAX_SIDE = 512
 
@@ -361,36 +368,73 @@ def _warn_16bit(n: int) -> None:
              f"([0, max] vers [0, 255]).")
 
 
+def _fits_in_crop(path, crop: int) -> bool:
+    """! @brief Vrai si une image tient dans un patch (ses deux côtés <= @p crop), lu dans l'en-tête seulement.
+
+    Une image illisible compte comme une tuile : elle sera écartée, avec un avertissement, à l'extraction.
+    """
+    try:
+        with Image.open(path) as img:
+            w, h = img.size
+    except Exception:
+        return True
+    return w <= crop and h <= crop
+
+
+def all_tiles(paths_: list, crop: int) -> bool:
+    """! @brief Vrai si toutes les images tiennent dans un patch (tuiles, par exemple 64 x 64 avec un crop de 64).
+
+    Lecture des en-têtes seulement, arrêtée à la première grande image.
+    @param paths_  Chemins des images.
+    @param crop    Côté des patchs.
+    @return True si chaque image a ses deux côtés <= @p crop.
+    """
+    return all(_fits_in_crop(p, crop) for p in paths_)
+
+
 def build_patch_bank(paths_: list, n_patches: int, crop: int, in_ch: int, device, seed=None,
-                     stats: dict | None = None) -> torch.Tensor:
+                     stats: dict | None = None, keep_all_tiles: bool = True, quiet: bool = False) -> torch.Tensor:
     """! @brief Extrait une fois pour toutes des patchs uint8 (avec le sous-échantillonnage de l'article).
 
     Par image, réduite d'abord si elle est assez grande (crop / min(w, h) <= 0,75) : un facteur d'échelle
     aléatoire entre max(crop / min(w, h), 0,3) et 0,75 ; une image dont un côté est inférieur à @p crop est
     agrandie à @p crop ; entre les deux, elle est gardée telle quelle. Puis plusieurs recadrages aléatoires
-    (n_patches / nombre d'images chacune). Si le jeu compte plus d'images que de patchs, @p n_patches chemins
-    sont tirés au hasard avant tout décodage : la banque ne dépasse jamais @p n_patches patchs. Avec @p seed,
-    tous les tirages (chemins, facteurs, recadrages) viennent d'un générateur propre à graine fixe : la banque
-    ne dépend pas de l'état global de random, et une reprise retrouve la même. Les images à plus de 8 bits
-    sont mises à l'échelle (to_8bit).
-    @param paths_      Chemins des images.
-    @param n_patches   Nombre de patchs visé (borne haute de la banque).
-    @param crop        Côté des patchs.
-    @param in_ch       1 (gris) ou 3 (RGB).
-    @param device      Device de la banque.
-    @param seed        Graine de tous les tirages (défaut : générateur global de random).
-    @param stats       Si fourni, reçoit le nombre d'images converties dans @c stats["converted"] et
-                       l'avertissement 16 bits est laissé à l'appelant ; sinon il est écrit ici.
+    (n_patches / nombre d'images chacune). Une tuile (deux côtés <= @p crop) ne donne qu'un patch : tous ses
+    recadrages seraient identiques. Si le jeu compte plus d'images que de patchs, @p n_patches chemins sont
+    tirés au hasard avant tout décodage, sauf si ce sont toutes des tuiles et que @p keep_all_tiles est vrai :
+    chaque tuile est alors gardée (aucune perdue, la banque dépasse @p n_patches) tant que la banque tient
+    dans config.MAX_BANK_BYTES. Sinon la banque ne dépasse jamais @p n_patches patchs. Avec @p seed, tous les
+    tirages (chemins, facteurs, recadrages) viennent d'un générateur propre à graine fixe : la banque ne dépend
+    pas de l'état global de random, et une reprise retrouve la même. Les images à plus de 8 bits sont mises à
+    l'échelle (to_8bit).
+    @param paths_           Chemins des images.
+    @param n_patches        Nombre de patchs visé (borne haute de la banque, sauf tuiles gardées).
+    @param crop             Côté des patchs.
+    @param in_ch            1 (gris) ou 3 (RGB).
+    @param device           Device de la banque.
+    @param seed             Graine de tous les tirages (défaut : générateur global de random).
+    @param stats            Si fourni, reçoit le nombre d'images converties dans @c stats["converted"] (et
+                            l'avertissement 16 bits est laissé à l'appelant ; sinon il est écrit ici), et dans
+                            @c stats["tiles"] si toutes les images extraites étaient des tuiles.
+    @param keep_all_tiles   Garde toutes les tuiles même au-delà de @p n_patches (faux pour un aperçu).
+    @param quiet            N'écrit pas la ligne de bilan (aperçu de l'interface).
     @return Tenseur uint8 (n, C, crop, crop) sur @p device.
     @throws ConfigError si aucune image n'est fournie ou lisible.
     """
+    from .config import MAX_BANK_BYTES
     if not paths_:
         raise ConfigError("aucune image d'entraînement")
     rng = random.Random(seed) if seed is not None else random
     if len(paths_) > n_patches:
-        paths_ = rng.sample(list(paths_), n_patches)
+        if (keep_all_tiles and len(paths_) * in_ch * crop * crop <= MAX_BANK_BYTES
+                and all_tiles(paths_, crop)):
+            n_patches = len(paths_)                    # une tuile par image : aucune n'est perdue
+            if not quiet:
+                _say(f"{len(paths_)} tuiles de {crop} px au plus : toutes gardées dans la banque (une par image).")
+        else:
+            paths_ = rng.sample(list(paths_), n_patches)
     base, extra = divmod(n_patches, len(paths_))     # répartition exacte : n_patches au total, jamais plus
-    converted = 0
+    converted = readable = n_tiles = 0
     patches, t0 = [], time.time()
     for i, p in enumerate(paths_):
         try:
@@ -411,56 +455,134 @@ def build_patch_bank(paths_: list, n_patches: int, crop: int, in_ch: int, device
         arr = np.asarray(img)
         arr = arr[None] if arr.ndim == 2 else arr.transpose(2, 0, 1)
         H, W = arr.shape[1:]
-        for _ in range(base + (i < extra)):
+        count = base + (i < extra)
+        readable += 1
+        if H == crop and W == crop:                  # tuile : tous ses recadrages sont identiques, un seul patch
+            count = min(count, 1)
+            n_tiles += 1
+        for _ in range(count):
             y0, x0 = rng.randint(0, H - crop), rng.randint(0, W - crop)
             patches.append(arr[:, y0:y0 + crop, x0:x0 + crop].copy())
     if not patches:
         raise ConfigError("aucune image d'entraînement lisible")
     if stats is not None:
         stats["converted"] = stats.get("converted", 0) + converted
+        stats["tiles"] = n_tiles == readable          # toutes les images extraites étaient des tuiles
     else:
         _warn_16bit(converted)
     bank = torch.from_numpy(np.stack(patches)).to(device)
-    _say(f"{len(bank)} patchs {tuple(bank.shape[1:])} en {time.time() - t0:.0f} s, "
-         f"{bank.numel() / 2 ** 20:.0f} Mo sur {bank.device}")
+    if not quiet:
+        _say(f"{len(bank)} patchs {tuple(bank.shape[1:])} en {time.time() - t0:.0f} s, "
+             f"{bank.numel() / 2 ** 20:.0f} Mo sur {bank.device}")
     return bank
 
 
-def sample_batch(bank: torch.Tensor, batch_size: int) -> torch.Tensor:
-    """! @brief Lot tiré avec remise dans la banque, converti en [0, 1], avec retournements aléatoires.
+def sample_batch(bank: torch.Tensor, step: int, batch_size: int, factor: int, seed: int) -> tuple:
+    """! @brief Lot d'un pas, tiré sans remise époque par époque, converti en [0, 1], sans augmentation.
 
+    Une époque compte len(bank) x @p factor exemples (augment.batch_indices) ; l'ordre ne dépend que de
+    (@p seed, époque) : une reprise rejoue les mêmes lots. Les retournements et autres transformations sont
+    faits ensuite par augment.augment_batch (lots d'entraînement seulement).
     @param bank        Banque uint8 de build_patch_bank().
+    @param step        Numéro du pas (à partir de 1).
     @param batch_size  Taille du lot.
-    @return Tenseur float sur le device de la banque.
+    @param factor      Facteur d'époque (augment["factor"]).
+    @param seed        Graine de la configuration.
+    @return Couple (tenseur float sur le device de la banque, numéro d'époque à partir de 1).
     """
-    idx = torch.randint(len(bank), (batch_size,), device=bank.device)
-    x = bank[idx].float().div_(255)
-    if random.random() < 0.5:
-        x = x.flip(-1)
-    if random.random() < 0.5:
-        x = x.flip(-2)
-    return x
+    idx, epoch = batch_indices(step, batch_size, len(bank), factor, seed)
+    x = bank[torch.from_numpy(idx).to(bank.device)].float().div_(255)
+    return x, epoch
+
+
+def spread_sample(groups: list, n: int) -> list:
+    """! @brief Échantillon de @p n éléments réparti régulièrement entre des groupes, puis dans chaque groupe.
+
+    Si @p n est au moins égal au nombre de groupes, chaque groupe donne au moins un élément ; les quotas sont
+    ensuite équilibrés (au plus la taille de chaque groupe), et les éléments d'un groupe sont pris à intervalles
+    réguliers (jamais simplement les premiers). Sinon, @p n groupes régulièrement espacés donnent chacun leur
+    élément du milieu. Déterministe.
+    @param groups  Listes d'éléments (ordre conservé dans le résultat).
+    @param n       Taille visée.
+    @return Liste d'au plus @p n éléments.
+    """
+    groups = [g for g in groups if g]
+    total = sum(len(g) for g in groups)
+    if n >= total:
+        return [x for g in groups for x in g]
+    G = len(groups)
+    if n <= G:
+        return [groups[i * G // n][len(groups[i * G // n]) // 2] for i in range(n)]
+    quota = [0] * G
+    left = n
+    while left:
+        room = [i for i in range(G) if quota[i] < len(groups[i])]
+        share = max(1, left // len(room))
+        for i in room:
+            if not left:
+                break
+            add = min(share, len(groups[i]) - quota[i], left)
+            quota[i] += add
+            left -= add
+    out = []
+    for g, k in zip(groups, quota):
+        out.extend(g[int((j + 0.5) * len(g) / k)] for j in range(k))
+    return out
+
+
+def _val_groups(split, val_paths: list) -> list:
+    """! @brief Images de validation regroupées par entrée du split (une source par dossier), dans l'ordre du split.
+
+    @param split      Split.
+    @param val_paths  Images de validation (split_images).
+    @return Liste de listes triées ; une image hors de toute entrée forme un groupe avec son dossier parent.
+    """
+    root = Path(paths.TRAIN_DIR)
+    entries = {PurePosixPath(f).parts: i for i, f in enumerate(split.folders("val"))}
+    groups = {}
+    for p in val_paths:
+        try:
+            rel = Path(p).relative_to(root).parts
+        except ValueError:
+            rel = ()
+        key = next((entries[rel[:k]] for k in range(len(rel), 0, -1) if rel[:k] in entries), None)
+        groups.setdefault(("e", key) if key is not None else ("d", str(Path(p).parent)), []).append(p)
+    order = sorted(groups, key=lambda k: (k[0] != "e", k[1]))
+    return [sorted(groups[k]) for k in order]
 
 
 def _pick_data(cfg: FinetuneConfig) -> tuple:
     """! @brief Images d'entraînement et de validation du split de la configuration (§ 9).
 
-    @param cfg  Configuration (@c split et @c mode).
-    @return Triplet (split, chemins d'entraînement, chemins de validation limités à MAX_VAL_IMAGES).
-    @throws ConfigError si le split manque, est invalide, d'un autre mode, ou si un ensemble est vide.
+    Un split de mode @c "tous" sert en gris comme en RGB : il est lu dans le mode de la configuration (en RGB,
+    les images grises sont écartées comme pour un split RGB). Un split qui fixe un côté maximal de crop
+    (@c crop non nul, par exemple 64 pour des tuiles) refuse un crop plus grand. La validation est un
+    échantillon réparti (spread_sample) : au moins une image par entrée de validation du split, MAX_VAL_IMAGES
+    au moins, MAX_VAL_GROUPS au plus.
+    @param cfg  Configuration (@c split, @c mode et @c crop).
+    @return Triplet (split, chemins d'entraînement, chemins de validation échantillonnés).
+    @throws ConfigError si le split manque, est invalide, d'un autre mode, si le crop dépasse celui du split,
+            ou si un ensemble est vide.
     """
     if not cfg.split:
         raise ConfigError("split : fichier de split obligatoire (splits/<nom>.json)")
     split = validate_split(load_split(resolve_path(cfg.split)))
-    if split.mode != cfg.mode:
+    if split.mode not in (cfg.mode, ALL_MODES):
         raise ConfigError(f"split « {split.name} » en mode {split.mode}, fine-tuning en mode {cfg.mode}")
-    train_paths = split_images(split, "train", warn=_say)
-    val_paths = split_images(split, "val", warn=_say)
+    max_crop = int(getattr(split, "crop", 0) or 0)
+    if max_crop and cfg.crop > max_crop:
+        raise ConfigError(f"crop : {cfg.crop} px demandés, mais le split « {split.name} » limite les patchs à "
+                          f"{max_crop} px (ses images sont des tuiles de cette taille) ; choisissez crop = {max_crop}")
+    as_mode = dataclasses.replace(split, mode=cfg.mode) if split.mode == ALL_MODES else split
+    train_paths = split_images(as_mode, "train", warn=_say)
+    val_paths = split_images(as_mode, "val", warn=_say)
     if not train_paths:
         raise ConfigError(f"split « {split.name} » : aucune image d'entraînement")
     if not val_paths:
         raise ConfigError(f"split « {split.name} » : aucune image de validation")
-    return split, train_paths, val_paths[:MAX_VAL_IMAGES]
+    groups = _val_groups(split, val_paths)
+    n_val = min(max(MAX_VAL_IMAGES, len(groups)), MAX_VAL_GROUPS)
+    return split, train_paths, spread_sample(groups, n_val)
 
 
 # ---------------------------------------------------------------- modèles et checkpoints
@@ -578,6 +700,20 @@ def load_checkpoint(path: Path, map_location="cpu") -> dict:
     if not Path(path).exists():
         raise FileNotFoundError(f"checkpoint introuvable : {path}")
     return torch.load(path, map_location=map_location, weights_only=True)
+
+
+def checkpoint_augment(path) -> dict | None:
+    """! @brief Augmentation avec laquelle un checkpoint existant a été entraîné, pour reprendre sans la changer.
+
+    @param path  Checkpoint (absent : None).
+    @return Le réglage @c cfg["augment"] du checkpoint, normalisé ; augment.legacy_augment() (miroirs seulement)
+            pour un checkpoint écrit avant l'augmentation ; None si le fichier n'existe pas.
+    @throws ConfigError si le réglage du checkpoint est invalide.
+    """
+    if not Path(path).exists():
+        return None
+    cfg = load_checkpoint(path).get("cfg") or {}
+    return validate_augment(cfg["augment"]) if "augment" in cfg else legacy_augment()
 
 
 def _read_ref(gitdir: Path, ref: str) -> str:
@@ -721,6 +857,13 @@ def train(cfg: FinetuneConfig, ckpt_path: Path, *, run_info: dict | None = None,
         seed_everything(cfg.seed + int(ck["step"]))
     bank = build_patch_bank(train_paths, cfg.n_patches, cfg.crop, cfg.in_ch, device, seed=cfg.seed, stats=stats16)
     _warn_16bit(stats16["converted"])
+    factor = cfg.augment["factor"]
+    _say(f"Augmentation (lots d'entraînement seulement) : {describe(cfg.augment, cfg.mode)}")
+    expected = bank_size(len(train_paths), cfg.n_patches, stats16["tiles"])   # ce qu'annonce l'interface
+    if expected != len(bank):
+        _say(f"ATTENTION : banque de {len(bank)} patchs au lieu des {expected} annoncés (images illisibles "
+             f"ou plafond mémoire) : les époques suivent la banque réelle.")
+    _say(epoch_summary(len(bank), factor, cfg.steps, cfg.batch_size)["text"])
 
     if ck is None:
         model, parent, pruned = initial_model(cfg)
@@ -796,7 +939,8 @@ def train(cfg: FinetuneConfig, ckpt_path: Path, *, run_info: dict | None = None,
         if step == decay_step:
             for g in opt.param_groups:
                 g["lr"] *= 0.1
-        x = sample_batch(bank, cfg.batch_size)
+        x, epoch = sample_batch(bank, step, cfg.batch_size, factor, cfg.seed)
+        x = augment_batch(x, cfg.augment, cfg.mode, step_generator(cfg.seed, step))
         opt.zero_grad(set_to_none=True)
         out = forward_train(model, x, amp)
         loss, mse, bpp = rd_loss(out, x, lam)
@@ -831,11 +975,11 @@ def train(cfg: FinetuneConfig, ckpt_path: Path, *, run_info: dict | None = None,
             for k, v in (("step", step), ("loss", l), ("bpp", b), ("psnr", psnr), ("aux", a)):
                 hist[k].append(v)
             mem = _gpu_mem_mb(device)
-            _say(f"step {step:>7}/{cfg.steps} | {it_s:5.1f} it/s | reste ~{eta / 60:4.1f} min | "
+            _say(f"step {step:>7}/{cfg.steps} | époque {epoch} | {it_s:5.1f} it/s | reste ~{eta / 60:4.1f} min | "
                  f"loss {l:.4f} | {b:.3f} bpp | {psnr:.2f} dB | aux {a:.1f}"
                  + ("" if mem is None else f" | GPU max {mem:.0f} Mio"))
             data = {"kind": "train", "loss": l, "mse": m, "bpp": b, "psnr": psnr, "aux": a, "it_s": it_s,
-                    "eta_s": eta, "lr": float(opt.param_groups[0]["lr"]), "steps": cfg.steps}
+                    "eta_s": eta, "lr": float(opt.param_groups[0]["lr"]), "steps": cfg.steps, "epoch": epoch}
             if mem is not None:
                 data["gpu_mem_mb"] = mem
             emit(step, data)

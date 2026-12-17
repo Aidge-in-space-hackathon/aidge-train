@@ -36,10 +36,10 @@ PROFILE_PRESETS = {"512 x 512": (512, 512), "Kodak 768 x 512": (512, 768), "1024
 ## Codecs cochés par défaut dans « Comparer à » : les références demandées par le cas d'usage.
 REFERENCE_KEYS = ("jpeg", "jpeg2000")
 ## Colonnes du tableau « Mesures » de l'onglet Tester, dans l'ordre de _row().
-MEASURE_COLUMNS = ["codec", "niveau", "débit", "bpp", "taux", "PSNR (dB)", "MS-SSIM", "encodage (ms)",
-                   "dont analyse (ms)", "décodage (ms)", "détails"]
+MEASURE_COLUMNS = ["codec", "niveau", "débit", "bpp", "bpp hors en-tête", "taux", "PSNR (dB)", "MS-SSIM",
+                   "encodage (ms)", "dont analyse (ms)", "décodage (ms)", "détails"]
 ## Largeurs de ces colonnes : toutes visibles sans défilement sur un écran d'ordinateur.
-MEASURE_WIDTHS = ["17%", "17%", "6%", "6%", "6%", "7%", "7%", "8%", "8%", "8%", "10%"]
+MEASURE_WIDTHS = ["15%", "15%", "5%", "6%", "8%", "5%", "6%", "7%", "8%", "8%", "8%", "9%"]
 
 
 # ---------------------------------------------------------------- choix proposés
@@ -219,7 +219,7 @@ def _row(row, res):
     """! @brief Ligne de tableau affichée pour une mesure de bench.evaluate()."""
     return {
         "codec": row["codec_label"], "niveau": row["niveau_label"], "débit": row["débit"], "bpp": row["bpp"],
-        "taux": row["taux"], "PSNR (dB)": row["psnr"], "MS-SSIM": row["ms_ssim"],
+        "bpp hors en-tête": row["bpp_hors_entete"], "taux": row["taux"], "PSNR (dB)": row["psnr"], "MS-SSIM": row["ms_ssim"],
         "encodage (ms)": row["t_encodage_ms"], "dont analyse (ms)": row["t_analyse_ms"],
         "décodage (ms)": row["t_decodage_ms"],
         "détails": ", ".join(f"{k} : {v}" for k, v in res.info.items()),
@@ -336,23 +336,35 @@ def run_benchmark(dataset, n_images, mode, keys, points, backend, real_rate, nam
     return (status, gr.update(choices=bench.list_runs(), value=selected)) + show_runs(selected, ref, metric)
 
 
-def run_proof_preset(mode, floor, ref, metric, progress=gr.Progress()):
-    """! @brief Préréglage « Preuve de compression » : jeux lunaire et Kodak, tous les codecs, débit réel.
+def proof_sets_update(mode):
+    """! @brief Menu des jeux de la preuve, relu sur le disque et remis à son choix par défaut.
+
+    @param mode  @c "gris" ou @c "rgb".
+    @return gr.update (choix et sélection, voir proof.pick_datasets()).
+    """
+    names = list(datasets())
+    return gr.update(choices=names, value=proof.pick_datasets(names, mode))
+
+
+def run_proof_preset(mode, floor, ref, metric, dataset_names=None, progress=gr.Progress()):
+    """! @brief Préréglage « Preuve de compression » : jeux choisis, tous les codecs, débit réel.
 
     @param mode      @c "gris" ou @c "rgb".
     @param floor     Plancher de qualité (PSNR, dB).
     @param ref       Courbe de référence du BD-rate.
     @param metric    Qualité du BD-rate.
+    @param dataset_names  Jeux à mesurer ; vide : choix par défaut (proof.pick_datasets()).
     @param progress  Barre de progression Gradio.
     @return Statut, mise à jour de la liste des campagnes, sorties de show_runs() puis tableau de la preuve.
     @throws gr.Error si aucun jeu d'images ou aucun codec n'est disponible.
     """
     available = datasets()
-    names = proof.pick_datasets(list(available), mode)
+    names = list(dataset_names or proof.pick_datasets(list(available), mode))
     keys = proof.proof_codec_keys(mode)
     images, codings = proof.estimate(available, names, keys)
     estimate = (f"Estimation : {images} images x {len(keys)} codecs x {proof.PROOF_POINTS} niveaux = "
-                f"{codings} codages (au plus {proof.PROOF_MAX_IMAGES} images par jeu).")
+                f"{codings} codages (au plus {proof.PROOF_MAX_IMAGES} images par jeu, {proof.VIVERIS_IMAGES} pour "
+                f"{proof.VIVERIS_TEST}).")
     gr.Info(estimate)
     t0 = time.time()
     try:
@@ -402,7 +414,7 @@ def show_runs(names, ref, metric):
     if ref not in curves:
         ref = next((c for c in curves if c.startswith("JPEG")), curves[0] if curves else None)
     bd = bench.bd_table(agg, ref, metric) if ref else pd.DataFrame()
-    cols = ["courbe", "niveau_label", "images", "bpp", "taux", "psnr", "ms_ssim", "t_encodage_ms", "t_analyse_ms",
+    cols = ["courbe", "niveau_label", "images", "bpp", "bpp_hors_entete", "taux", "psnr", "ms_ssim", "t_encodage_ms", "t_analyse_ms",
             "t_decodage_ms"]
     table = agg[cols] if not agg.empty else agg
     return (bench.rd_figure(agg, "psnr"), bench.rd_figure(agg, "ms_ssim_db"), bench.time_figure(agg),
@@ -612,6 +624,8 @@ HELP = """
 ### Mesures
 - **bpp** : bits par pixel du flux compressé. **Réel** : taille du fichier produit par le codeur arithmétique
   (avec en-tête), décodé et vérifié. **Estimé** : entropie prédite par le modèle (plus rapide, écart de l'ordre de 0,5 %).
+- **bpp hors en-tête** : le même flux sans les en-têtes du format. La preuve, les BD-rates et les gains
+  l'utilisent : sur une tuile de 64x64, l'en-tête JPEG pèse plus que l'image.
 - **PSNR** et **MS-SSIM** sur l'image 8 bits reconstruite (MS-SSIM à 5 échelles, image d'au moins {MS_SSIM_MIN_SIDE} px de côté).
   MS-SSIM (dB) = -10 log10(1 - MS-SSIM).
 - **BD-rate** : écart de débit moyen à qualité égale par rapport à la courbe de référence (Bjøntegaard).
@@ -634,7 +648,9 @@ class MonCodec(Codec):
         return [Level(q, f"qualité {q}") for q in (10, 50, 90)]
     def run(self, img, level, mode, backend=None, real_rate=True):
         ...                                # compresser puis décompresser img (uint8)
-        return Result(recon, n_bits, "réel", {"encodage": t_enc, "décodage": t_dec})
+        # dernier argument : taille du flux SANS en-tête (bits), pour la colonne bpp_hors_entete ; None si inconnue
+        # (la preuve compare alors tout le monde sur le fichier complet, et le dit)
+        return Result(recon, n_bits, "réel", {"encodage": t_enc, "décodage": t_dec}, {}, payload_bits)
 
 def codecs():
     return [MonCodec()]
@@ -740,8 +756,11 @@ def build(host=None):
                             b_n = gr.Slider(1, step=1, label="Nombre d'images", **image_count_slider(len(imgs0)))
                         b_go = gr.Button("Lancer la campagne", variant="primary", elem_classes="main-action")
                         b_proof = gr.Button("Preuve de compression")
-                        ui_style.hint("**Preuve de compression** : un clic mesure tous les codecs disponibles sur le "
-                                      "jeu lunaire puis sur Kodak, en débit réel, et compare au JPEG 2000 et au modèle "
+                        b_proof_sets = gr.Dropdown(ds, value=proof.pick_datasets(ds, "gris"), multiselect=True,
+                                                   label="Jeux de la preuve")
+                        ui_style.hint("**Preuve de compression** : un clic mesure tous les codecs disponibles sur les "
+                                      "jeux choisis (par défaut viveris-test s'il est installé, sinon le jeu lunaire "
+                                      "et Kodak), en débit réel, et compare hors en-tête au JPEG 2000 et au modèle "
                                       "pré-entraîné de même famille.")
                         b_status = gr.Markdown()
                         with gr.Accordion("Options", open=False):
@@ -789,7 +808,10 @@ def build(host=None):
                 b_go.click(run_benchmark, [b_dataset, b_n, mode, b_keys, b_points, b_backend, b_real, b_name, ref,
                                            metric], [b_status, runs] + show_outputs, api_name="benchmark"
                            ).then(minimal_view, min_inputs, min_outputs, api_visibility="private")
-                b_proof.click(run_proof_preset, [mode, b_floor, ref, metric], [b_status, runs] + show_outputs + [proof_df],
+                mode.input(proof_sets_update, mode, b_proof_sets, api_visibility="private")
+                demo.load(proof_sets_update, mode, b_proof_sets, api_visibility="private")   # jeu installé depuis
+                b_proof.click(run_proof_preset, [mode, b_floor, ref, metric, b_proof_sets],
+                              [b_status, runs] + show_outputs + [proof_df],
                               api_name="proof").then(minimal_view, min_inputs, min_outputs, api_visibility="private")
                 b_fmetric.input(floor_defaults, b_fmetric, b_floor).then(minimal_view, min_inputs, min_outputs,
                                                                          api_visibility="private")

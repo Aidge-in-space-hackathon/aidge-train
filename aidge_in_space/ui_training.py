@@ -9,8 +9,10 @@ et docs/conception_finetuning.md, § 8 (les jobs sont des fine-tunings bmshj2018
 Les actions sur un job (cancel_job, requeue_job, job_action, job_choices, worker_banner) servent aussi à l'onglet
 5 (aidge_in_space.ui_optim) : elles tiennent compte du type du job (@c train ou @c optim).
 """
+import copy
 import functools
 import http.client
+import math
 import os
 import re
 import shutil
@@ -27,13 +29,14 @@ import pandas as pd
 from matplotlib.figure import Figure
 from PIL import Image
 
-from . import config, pcam, ui_style
+from . import config, pcam, ui_style, viveris
 from .dataset_catalog import CATALOG, download_archive
 from .images import IMAGE_EXTS, MODE_LABELS, list_images
 from .jobs import STATUS_LABELS, JobStore, is_legacy
-from .splits import auto_split, list_splits, load_split, validate_split
+from .splits import AUTO_HELD_OUT, SPLIT_ALL, auto_split, list_splits, load_split, splits_dir, validate_split
+from .training import augment as aug
 from .training.imaging import to_8bit
-from .training.config import BASES, LAMBDAS, PRESETS, FinetuneConfig, preset_configs, schedule_for
+from .training.config import BASES, LAMBDAS, PRESETS, FinetuneConfig, preset_configs, resolve_path, schedule_for
 
 ## Qualités CompressAI proposées (point de départ du fine-tuning).
 QUALITY_CHOICES = list(LAMBDAS)
@@ -486,6 +489,7 @@ def install_catalog_dataset(key, train_dir=None, progress=None):
 
     Un jeu déjà présent n'est pas retéléchargé. Sinon, l'archive est vérifiée, extraite dans un dossier de
     préparation, puis ses images passent par create_dataset (mêmes contrôles et même tout ou rien qu'un envoi).
+    Un jeu Hugging Face (Viveris) est installé par viveris.install() et n'est présent qu'avec son jeu de test.
     Le dossier de préparation porte un nom fixe : s'il reste d'un arrêt brutal, le prochain essai le supprime.
     Appels à sérialiser pour un même jeu (concurrency_limit=1 côté Gradio).
     @param key        Clé de dataset_catalog.CATALOG.
@@ -499,7 +503,7 @@ def install_catalog_dataset(key, train_dir=None, progress=None):
         raise ValueError("Choisissez un jeu à télécharger.")
     root = Path(train_dir) if train_dir is not None else Path(config.TRAIN_DIR)
     dest = root / entry.key
-    if dest.is_dir() and list_images(dest):
+    if dest.is_dir() and list_images(dest) and (not entry.repo_id or list_images(root.parent / viveris.TEST_SET)):
         return dest, [], False
     root.mkdir(parents=True, exist_ok=True)
     needed = entry.size_bytes + 2 * entry.unpacked_mb * 2 ** 20    # archive, images extraites, copie dans le jeu
@@ -512,6 +516,8 @@ def install_catalog_dataset(key, train_dir=None, progress=None):
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir()
     try:
+        if entry.repo_id:
+            return dest, viveris.install(entry, stage, root, report), True
         if entry.files:
             return _install_file_list(entry, stage, root, report), [], True
         archive = stage / "archive"
@@ -708,7 +714,7 @@ def split_choices(folder=None):
     for path in list_splits(folder):
         try:
             s = load_split(path)
-            label = f"{s.name} ({s.mode})"
+            label = f"{s.name} ({'gris ou couleur' if s.mode == SPLIT_ALL else s.mode})"
         except ValueError:
             label = f"{path.stem} (illisible)"
         out.append((label, _portable_path(path)))
@@ -721,6 +727,208 @@ def form_split_choices():
     @return Liste de couples (libellé, valeur) ; la valeur du premier est AUTO_SPLIT.
     """
     return [(AUTO_SPLIT_LABEL, AUTO_SPLIT)] + split_choices()
+
+
+def split_crop(split, dataset=None) -> int:
+    """! @brief Côté maximal des morceaux imposé par le split choisi dans le formulaire.
+
+    @param split    Valeur du menu Split (fichier, ou AUTO_SPLIT).
+    @param dataset  Jeu d'images, utile au split automatique.
+    @return Taille en pixels ; 0 si le split n'impose rien ou est illisible.
+    """
+    if split == AUTO_SPLIT:
+        if dataset != viveris.TRAIN_SET:
+            return 0
+        split = splits_dir() / f"{viveris.TRAIN_SET}.json"
+    if not split:
+        return 0
+    try:
+        return load_split(resolve_path(str(split))).crop
+    except ValueError:
+        return 0
+
+
+def fit_crop(split, dataset, preset, crop, forced) -> tuple:
+    """! @brief « Taille des morceaux » à afficher quand le split, le jeu ou le préréglage change.
+
+    @param split    Valeur du menu Split.
+    @param dataset  Jeu d'images choisi.
+    @param preset   Préréglage choisi.
+    @param crop     Valeur actuelle du champ.
+    @param forced   Vrai si le champ a été réglé par un split précédent.
+    @return Couple (valeur du champ, nouveau @p forced). En quittant un split qui l'imposait, la valeur du
+            préréglage revient.
+    """
+    limit = split_crop(split, dataset)
+    if limit:
+        return limit, True
+    if forced:
+        return preset_values(preset).get("crop", FORM_DEFAULTS["crop"]) if preset else FORM_DEFAULTS["crop"], False
+    return crop, False
+
+
+def strength_step(technique) -> float:
+    """! @brief Pas du curseur d'intensité d'une technique : une puissance de dix, environ 1/50 de l'étendue.
+
+    @param technique  aug.Technique avec intensité (@c has_strength).
+    @return Pas du curseur (0,01 pour une étendue de 0,5 à 1 ; 1 pour 180 degrés).
+    """
+    span = (technique.strength_max or 1.0) - (technique.strength_min or 0.0)
+    return float(10 ** math.floor(math.log10(max(span, 1e-6) / 50)))
+
+
+def augment_from_form(factor, values) -> dict:
+    """! @brief Dictionnaire d'augmentation construit depuis les champs du formulaire.
+
+    @param factor  Facteur d'époque.
+    @param values  Valeurs à plat, dans l'ordre de aug.TECHNIQUES : case, probabilité, puis intensité pour les
+                   seules techniques qui en ont une.
+    @return Dictionnaire au format de aug.default_augment() (non validé : launch_jobs() le fait).
+    @throws ValueError si le facteur est vide ou si les valeurs ne correspondent pas aux techniques.
+    """
+    vals = list(values or [])
+    out = {"factor": _num("facteur d'augmentation", factor)}
+    i = 0
+    for t in aug.TECHNIQUES:
+        width = 3 if t.has_strength else 2
+        if i + width > len(vals):
+            raise ValueError("Réglages d'augmentation incomplets.")
+        out[t.key] = {"on": bool(vals[i]), "p": vals[i + 1], "strength": vals[i + 2] if t.has_strength else 0.0}
+        i += width
+    if i != len(vals):
+        raise ValueError("Réglages d'augmentation en trop.")
+    return out
+
+
+def augment_form_values(augment) -> list:
+    """! @brief Valeurs des champs d'augmentation du formulaire pour un dictionnaire (inverse d'augment_from_form()).
+
+    @param augment  Dictionnaire d'augmentation (validé ou non).
+    @return Liste à plat : facteur, puis case, probabilité et (si la technique en a une) intensité de chaque
+            technique, dans l'ordre des composants @c t_factor et @c aug_inputs. Une technique absente prend
+            son réglage par défaut.
+    """
+    full = aug.validate_augment(augment)
+    out = [full["factor"]]
+    for t in aug.TECHNIQUES:
+        e = full[t.key]
+        out += [e["on"], e["p"]] + ([e["strength"]] if t.has_strength else [])
+    return out
+
+
+def augment_visibility(mode) -> list:
+    """! @brief Techniques affichées pour un mode d'image.
+
+    @param mode  @c "gris" ou @c "rgb".
+    @return Un booléen par technique de aug.TECHNIQUES : vrai si elle s'applique dans ce mode.
+    """
+    return [mode in t.modes for t in aug.TECHNIQUES]
+
+
+def train_bank_info(split, dataset=None, train_dir=None):
+    """! @brief Images d'entraînement d'un split et indication « tuiles », pour calculer la banque de patchs.
+
+    Une image de la taille des morceaux ne donne qu'un patch : le split le garantit quand il borne la taille des
+    morceaux (@c crop non nul, comme Viveris). Les images d'autres jeux ne sont pas ouvertes pour le vérifier.
+    @param split      Valeur du menu Split (fichier, ou AUTO_SPLIT).
+    @param dataset    Jeu d'images, utile au split automatique.
+    @param train_dir  Dossier des jeux ; None : config.TRAIN_DIR.
+    @return Couple (nombre d'images, vrai si ce sont des tuiles), ou None si le split ne peut pas être résolu.
+    """
+    n = count_train_images(split, dataset, train_dir)
+    return None if n is None else (n, bool(split_crop(split, dataset)))
+
+
+def count_train_images(split, dataset=None, train_dir=None):
+    """! @brief Nombre d'images d'entraînement d'un split, compté sans ouvrir aucune image.
+
+    Pour le split automatique d'un jeu (hors Viveris), le découpage n'est pas écrit : le nombre est celui du jeu
+    moins la validation et le test (AUTO_HELD_OUT chacun). En RGB, les images grises écartées à l'entraînement
+    ne sont pas retirées.
+    @param split      Valeur du menu Split (fichier, ou AUTO_SPLIT).
+    @param dataset    Jeu d'images, utile au split automatique.
+    @param train_dir  Dossier des jeux ; None : config.TRAIN_DIR.
+    @return Nombre d'images, ou None si le split ne peut pas être résolu.
+    """
+    root = Path(train_dir) if train_dir is not None else Path(config.TRAIN_DIR)
+    try:
+        if split == AUTO_SPLIT:
+            if dataset != viveris.TRAIN_SET:
+                n = len(list_images(root / dataset)) if dataset else 0
+                return n - 2 * max(1, round(n * AUTO_HELD_OUT)) if n >= 3 else None
+            split = splits_dir() / f"{viveris.TRAIN_SET}.json"
+        if not split:
+            return None
+        s = load_split(resolve_path(str(split)))
+        n = sum(1 if (root / f).is_file() else len(list_images(root / f)) for f in s.train)
+    except (ValueError, OSError):
+        return None
+    return n or None
+
+
+def epoch_text(info, factor, steps, batch_size, n_patches) -> str:
+    """! @brief Phrase d'époque (aug.epoch_summary) sur la banque réelle (aug.bank_size), ou « inconnu ».
+
+    @param info        Couple de train_bank_info(), ou None.
+    @param factor      Facteur d'augmentation.
+    @param steps       Nombre de pas.
+    @param batch_size  Taille du lot.
+    @param n_patches   Nombre de morceaux gardés en mémoire.
+    @return Texte pour le formulaire.
+    """
+    if info is None:
+        return "Exemples d'entraînement par époque : inconnu (choisissez un jeu d'images et un split)."
+    try:
+        bank = aug.bank_size(info[0], int(n_patches), info[1])
+        return aug.epoch_summary(bank, factor, steps, batch_size)["text"]
+    except (TypeError, ValueError):
+        return "Résumé de l'époque indisponible pour ces réglages."
+
+
+def preview_paths(split, dataset, train_dir=None) -> list:
+    """! @brief Images d'où tirer l'aperçu : celles du split choisi, sinon le dossier du jeu.
+
+    @param split      Valeur du menu Split.
+    @param dataset    Jeu d'images.
+    @param train_dir  Dossier des jeux ; None : config.TRAIN_DIR.
+    @return Chemins (liste vide si rien n'est trouvé).
+    """
+    root = Path(train_dir) if train_dir is not None else Path(config.TRAIN_DIR)
+    if split == AUTO_SPLIT and dataset == viveris.TRAIN_SET:
+        split = splits_dir() / f"{viveris.TRAIN_SET}.json"
+    if split and split != AUTO_SPLIT:
+        try:
+            s = load_split(resolve_path(str(split)))
+            found = [p for f in s.train for p in ([root / f] if (root / f).is_file() else list_images(root / f))]
+            if found:
+                return found
+        except (ValueError, OSError):
+            pass
+    return list_images(root / dataset) if dataset else []
+
+
+def preview_images(split, dataset, mode, crop, seed, augment, train_dir=None, n=8) -> list:
+    """! @brief Aperçu de l'augmentation : exemples transformés comme à l'entraînement, rien écrit sur disque.
+
+    @param split      Valeur du menu Split.
+    @param dataset    Jeu d'images.
+    @param mode       @c "gris" ou @c "rgb".
+    @param crop       Taille des morceaux.
+    @param seed       Graine (celle du formulaire : même graine, même aperçu).
+    @param augment    Dictionnaire d'augmentation (augment_from_form()).
+    @param train_dir  Dossier des jeux ; None : config.TRAIN_DIR.
+    @param n          Nombre d'exemples.
+    @return Liste d'images PIL.
+    @throws ValueError (dont ConfigError) si aucun jeu ou aucune image n'est disponible, ou si un réglage est invalide.
+    """
+    paths = preview_paths(split, dataset, train_dir)
+    if not dataset and not paths:
+        raise ValueError("Choisissez d'abord un jeu d'images (ou ajoutez-en un avec « Ajouter des images »).")
+    if not paths:
+        raise ValueError(f"Aucune image dans le jeu « {dataset} » : ajoutez-en pour voir un aperçu.")
+    if mode not in MODE_LABELS:
+        raise ValueError("Choisissez le mode (gris ou couleur).")
+    return aug.preview(paths, augment, mode, _num("taille des morceaux", crop), _num("graine", seed), n)
 
 
 def _portable_path(path):
@@ -743,7 +951,7 @@ def _num(field, v):
 
 
 def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps, batch_size, lr, crop,
-                n_patches, seed, preset=None, train_dir=None, init_from=None, dataset=None):
+                n_patches, seed, preset=None, train_dir=None, init_from=None, dataset=None, augment=None):
     """! @brief Crée les jobs de fine-tuning d'un formulaire (tout ou rien).
 
     Un job par λ coché (aucun λ coché : un job au λ de la qualité). Avec le préréglage à plusieurs jobs
@@ -753,7 +961,7 @@ def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps,
     @param name        Nom du run (obligatoire).
     @param author      Auteur (facultatif).
     @param split       Fichier de split (relatif au dépôt ou absolu), voir split_choices(), ou AUTO_SPLIT.
-    @param mode        @c "gris" ou @c "rgb" (doit être celui du split).
+    @param mode        @c "gris" ou @c "rgb" (doit être celui du split, sauf split de mode « tous »).
     @param base        @c "factorized" ou @c "hyperprior".
     @param quality     Qualité CompressAI de départ (1 à 8).
     @param lambdas     Valeurs de λ (convention CompressAI, dédupliquées, triées) ; vide : λ de la qualité.
@@ -767,6 +975,8 @@ def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps,
     @param train_dir   Dossier des données du split ; None : config.TRAIN_DIR.
     @param init_from   Checkpoint fine-tuné de départ ; obligatoire avec le préréglage de récupération, ignoré sinon.
     @param dataset     Jeu d'images découpé quand @p split vaut AUTO_SPLIT, ignoré sinon.
+    @param augment     Dictionnaire d'augmentation (augment_from_form()), validé avec la configuration ; None :
+                       réglage par défaut. Les préréglages ne le changent pas.
     @return Identifiants des jobs créés, dans l'ordre de création.
     @throws ValueError (dont ConfigError) si le nom est vide, si le split est absent, invalide ou d'un autre
             mode, ou si un réglage est invalide.
@@ -779,18 +989,22 @@ def launch_jobs(store, name, author, split, mode, base, quality, lambdas, steps,
     if not split:
         raise ValueError("Choisissez un split (fichier splits/<nom>.json : dossiers d'entraînement, de "
                          "validation et de test).")
-    from .training.config import resolve_path
     if split == AUTO_SPLIT:
         split = str(auto_split(dataset, mode, train_dir))
     s = validate_split(load_split(resolve_path(split)), train_dir)
-    if s.mode != mode:
+    if s.mode not in (mode, SPLIT_ALL):
         raise ValueError(f"Le split « {s.name} » est en mode {s.mode} : choisissez ce mode ou un autre split.")
+    if s.crop and _num("crop", crop) > s.crop:
+        raise ValueError(f"Le split « {s.name} » impose des morceaux de {s.crop} px au plus : réglez la « Taille "
+                         "des morceaux ».")
     lams = sorted({float(_num("λ", v)) for v in (lambdas or [])}) or [None]
     steps = _num("nombre de pas", steps)
     common = {"name": name, "author": (author or "").strip(), "split": _portable_path(resolve_path(split)),
               "mode": mode, "base": base, "steps": steps, "batch_size": _num("batch", batch_size), "lr": lr,
               "crop": _num("crop", crop), "n_patches": _num("patchs", n_patches), "seed": _num("graine", seed),
               **schedule_for(steps)}
+    if augment is not None:
+        common["augment"] = augment
     key = PRESET_CHOICES.get(preset)
     if key == "recuperation":
         if not init_from:
@@ -1123,7 +1337,8 @@ def duplicate_config(store, job_id):
     @param store   JobStore.
     @param job_id  Identifiant du job.
     @return Dictionnaire @c name (« nom (copie) »), @c author, @c split, @c mode, @c preset, @c base, @c quality,
-            @c lambdas, @c steps, @c batch_size, @c lr, @c crop, @c n_patches, @c seed, @c init_from.
+            @c lambdas, @c steps, @c batch_size, @c lr, @c crop, @c n_patches, @c seed, @c init_from, et @c augment
+            (celui du job ; @c legacy_augment() pour un job enregistré avant l'augmentation).
     @throws KeyError si le job est inconnu.
     @throws ValueError si le job est une optimisation Aidge, ou un ancien entraînement Ballé 2017 (historique).
     """
@@ -1137,7 +1352,7 @@ def duplicate_config(store, job_id):
     return {"name": f"{job.name} (copie)", "author": job.author, "split": c.split, "mode": c.mode,
             "preset": CUSTOM_PRESET, "base": c.base, "quality": c.quality, "lambdas": [c.effective_lmbda],
             "steps": c.steps, "batch_size": c.batch_size, "lr": c.lr, "crop": c.crop, "n_patches": c.n_patches,
-            "seed": c.seed, "init_from": c.init_from or None}
+            "seed": c.seed, "init_from": c.init_from or None, "augment": copy.deepcopy(c.augment)}
 
 
 def worker_banner(store, kind="train"):
@@ -1288,6 +1503,10 @@ def build_tabs(store=None, tabs=None):
     ds_names = [v for _, v in ds_choices]
     sp_choices = form_split_choices()
     first = {**FORM_DEFAULTS, **preset_values(next(iter(PRESET_CHOICES)))}
+    limit0 = split_crop(AUTO_SPLIT, ds_names[0] if ds_names else None)
+    count0 = train_bank_info(AUTO_SPLIT, ds_names[0] if ds_names else None)
+    if limit0:
+        first["crop"] = limit0
     nav = [tabs] if tabs is not None else []
     jobs0 = job_choices(store)
 
@@ -1317,7 +1536,8 @@ def build_tabs(store=None, tabs=None):
                                    "à la validation et au test."):
                     t_split = gr.Dropdown(sp_choices, value=AUTO_SPLIT, label="Split",
                                           info="Automatique : 80 / 10 / 10 du jeu d'images ci-dessous. Les autres "
-                                          "choix ont leurs propres dossiers et ignorent ce menu.")
+                                          "choix ont leurs propres dossiers et ignorent ce menu. Le jeu "
+                                          "Viveris garde toujours son split par source.")
                     t_dataset = gr.Dropdown(ds_choices, value=ds_names[0] if ds_names else None, label="Jeu d'images")
                     d_gallery = gr.Gallery(dataset_samples(ds_names[0]) if ds_names else [], label="Aperçu du jeu",
                                            show_label=False, columns=6, height=130, object_fit="contain")
@@ -1360,6 +1580,40 @@ def build_tabs(store=None, tabs=None):
                                               info="Plus il est grand, plus la mémoire utilisée augmente.")
                         t_seed = gr.Number(value=first["seed"], precision=0, minimum=0, label="Graine aléatoire",
                                            info="Pour refaire exactement le même entraînement.")
+                with gr.Accordion("Augmentation des données", open=False):
+                    ui_style.hint("Les transformations sont appliquées à la volée, sur les images d'**entraînement "
+                                  "seulement** : jamais sur la validation ni sur le test, et rien n'est écrit sur le disque. "
+                                  "Bruit et flou sont désactivés par défaut : ils faussent le compromis débit / "
+                                  "distorsion (le modèle apprendrait à compresser du bruit que le test ne contient pas). "
+                                  "Il n'y a pas de case « recadrage aléatoire » : sans effet sur des tuiles de 64 px, et "
+                                  "la banque de morceaux le fait déjà sur les grandes images.")
+                    with gr.Row():
+                        t_factor = gr.Number(value=aug.DEFAULT_FACTOR, precision=0, minimum=aug.FACTOR_MIN,
+                                             maximum=aug.FACTOR_MAX, label="Facteur d'augmentation",
+                                             info=f"De {aug.FACTOR_MIN} à {aug.FACTOR_MAX}. Règle seulement la "
+                                             "longueur d'une époque (chaque image y est vue ce nombre de fois, avec un "
+                                             "tirage différent) : la durée de l'entraînement reste fixée par le "
+                                             "nombre de pas.")
+                        t_epoch = gr.Markdown(epoch_text(count0, aug.DEFAULT_FACTOR, first["steps"],
+                                                         first["batch_size"], first["n_patches"]))
+                    t_count = gr.State(count0)
+                    aug_inputs, aug_groups = [], []
+                    for tech, d in ((t, aug.default_augment()[t.key]) for t in aug.TECHNIQUES):
+                        with gr.Group(visible="gris" in tech.modes) as group:
+                            a_on = gr.Checkbox(value=d["on"], label=tech.label, info=tech.help)
+                            with gr.Row():
+                                a_p = gr.Slider(0, 1, value=d["p"], step=0.05, label="Probabilité")
+                                fields = [a_on, a_p]
+                                if tech.has_strength:
+                                    fields.append(gr.Slider(tech.strength_min, tech.strength_max, value=d["strength"],
+                                                            step=strength_step(tech),
+                                                            label=f"Intensité ({tech.unit})"))
+                        aug_inputs += fields
+                        aug_groups.append(group)
+                    p_go = gr.Button("Aperçu")
+                    p_gallery = gr.Gallery(label="Exemples augmentés", columns=4, height=260, object_fit="contain")
+                    ui_style.hint("**Aperçu** : 8 morceaux du jeu choisi, transformés comme à l'entraînement avec la "
+                                  "graine du formulaire.")
                 with ui_style.card("Coût estimé à bord", "Ce que l'encodeur demandera à la carte. MAC : opérations de "
                                    "calcul, moins il y en a, plus il est léger."):
                     t_estimate = gr.Markdown(_initial_estimate(first))
@@ -1473,17 +1727,24 @@ def build_tabs(store=None, tabs=None):
         except (ValueError, TypeError):
             return "Estimation indisponible pour ces réglages."
 
-    t_preset.input(on_preset, t_preset, form[1:])
+    # Un split qui borne les morceaux (tuiles de 64 px) règle le champ, y compris après un préréglage.
+    s_forced = gr.State(bool(limit0))
+    crop_args = (fit_crop, [t_split, t_dataset, t_preset, t_crop, s_forced], [t_crop, s_forced])
+    t_preset.input(on_preset, t_preset, form[1:]).then(*crop_args, show_progress="hidden")
+    t_split.change(*crop_args, show_progress="hidden")
+    t_dataset.change(*crop_args, show_progress="hidden")
     for comp in (t_mode, t_base, t_quality):
         comp.change(on_estimate, [t_mode, t_base, t_quality], t_estimate, show_progress="hidden")
 
     # Adaptateur de launch_jobs : ouvre le suivi sur le premier entraînement créé.
     def on_launch(*vals):
-        v = dict(zip(FORM_KEYS, vals))
+        n = len(FORM_KEYS)
+        v = dict(zip(FORM_KEYS, vals[:n]))
         try:
             ids = launch_jobs(store, v["name"], v["author"], v["split"], v["mode"], v["base"], v["quality"],
                               v["lambdas"], v["steps"], v["batch_size"], v["lr"], v["crop"], v["n_patches"],
-                              v["seed"], preset=v["preset"], init_from=v["init_from"], dataset=vals[-1])
+                              v["seed"], preset=v["preset"], init_from=v["init_from"], dataset=vals[n],
+                              augment=augment_from_form(vals[n + 1], vals[n + 2:]))
         except ValueError as e:
             raise gr.Error(str(e)) from None
         txt = "Entraînements créés : " + ", ".join(f"n°{i}" for i in ids) + "."
@@ -1492,7 +1753,34 @@ def build_tabs(store=None, tabs=None):
         gr.Info(txt)
         return [txt, jobs_table(store), gr.update(choices=job_choices(store), value=ids[0])] + go("suivi")
 
-    t_go.click(on_launch, form + [t_dataset], [t_result, s_table, s_pick] + nav)
+    t_go.click(on_launch, form + [t_dataset, t_factor] + aug_inputs, [t_result, s_table, s_pick] + nav)
+
+    # ---- callbacks Augmentation
+    # Images d'entraînement du split : recomptées quand le split ou le jeu change, pas à chaque frappe.
+    def on_count(split, dataset):
+        return train_bank_info(split, dataset)
+
+    # Exemples effectifs par époque, à partir du compte mémorisé.
+    def on_epoch(count, factor, steps, batch, patches):
+        return epoch_text(count, factor, steps, batch, patches)
+
+    epoch_args = (on_epoch, [t_count, t_factor, t_steps, t_batch, t_patches], t_epoch)
+    for comp in (t_split, t_dataset):
+        comp.change(on_count, [t_split, t_dataset], t_count, show_progress="hidden").then(*epoch_args, show_progress="hidden")
+    for comp in (t_factor, t_steps, t_batch, t_patches):
+        comp.change(*epoch_args, show_progress="hidden")
+    # Techniques propres à un mode : masquées dans l'autre.
+    t_mode.change(lambda m: [gr.update(visible=v) for v in augment_visibility(m)], t_mode, aug_groups,
+                  show_progress="hidden")
+
+    # Adaptateur de preview_images : erreurs affichées sans trace.
+    def on_preview(split, dataset, mode, crop, seed, factor, *vals):
+        try:
+            return preview_images(split, dataset, mode, crop, seed, augment_from_form(factor, vals))
+        except (ValueError, OSError) as e:
+            raise gr.Error(str(e)) from None
+
+    p_go.click(on_preview, [t_split, t_dataset, t_mode, t_crop, t_seed, t_factor] + aug_inputs, p_gallery)
 
     # ---- callbacks Suivre
     # Détail d'un job pour les trois zones d'affichage.
@@ -1532,11 +1820,12 @@ def build_tabs(store=None, tabs=None):
         if vals["split"] not in names:
             gr.Warning(f"Le split « {vals['split']} » n'existe plus : choisissez-en un autre.")
         gr.Info("Configuration copiée dans l'onglet Fine-tuner.")
-        return _form_updates(vals, names) + go("entrainement")
+        return _form_updates(vals, names) + [gr.update(value=v) for v in augment_form_values(vals["augment"])] \
+            + go("entrainement")
 
     s_cancel.click(on_cancel, [s_pick, s_confirm], [s_msg, s_confirm])
     s_requeue.click(on_requeue, s_pick, s_msg)
-    s_dup.click(on_dup, s_pick, form + nav)
+    s_dup.click(on_dup, s_pick, form + [t_factor] + aug_inputs + nav)
 
     # Ouverture de l'onglet Fine-tuner : jeux et splits créés depuis une autre session.
     def on_train_tab(current, current_split):

@@ -370,7 +370,9 @@ def fill_dataset(folder, n, seed=0):
         Image.fromarray(arr).save(folder / f"{i}.png")
 
 
-def test_split_auto_par_images(store, train_dir):
+def test_split_auto_par_images(store, train_dir, monkeypatch):
+    from aidge_in_space.training import loop
+    monkeypatch.setattr(config, "TRAIN_DIR", train_dir)
     fill_dataset(train_dir / "lune", 20)
     (jid,) = ui.launch_jobs(store, "n", "", ui.AUTO_SPLIT, "gris", "factorized", 1, [], 10, 2, 1e-4, 64, 4, 1,
                             train_dir=train_dir, dataset="lune")
@@ -379,6 +381,8 @@ def test_split_auto_par_images(store, train_dir):
     assert path.parent == train_dir.parent / "splits" and s.mode == "gris"
     assert [len(s.folders(p)) for p in splits.PARTS] == [16, 2, 2]
     assert len(set(s.train + s.val + s.test)) == 20                                    # tout, sans doublon
+    _, train_paths, val_paths = loop._pick_data(FinetuneConfig.from_job(store.get(jid).config))
+    assert len(train_paths) == 16 and len(val_paths) == 2                              # ce que lit la boucle
     assert splits.auto_split("lune", "gris", train_dir) == path                        # reproductible
     before = path.read_text(encoding="utf-8")
     fill_dataset(train_dir / "lune" / "ajout", 5, seed=100)
@@ -543,7 +547,8 @@ def test_duplicate_config(store, train_dir):
     assert d["name"] == "lune (copie)" and d["author"] == "Bob" and d["split"].endswith("lune-gris.json")
     assert d["mode"] == "gris" and d["preset"] == "Personnalisé" and d["lambdas"] == [0.0035]
     assert d["base"] == "hyperprior" and d["quality"] == 2 and d["steps"] == 100 and d["crop"] == 64
-    assert set(ui.FORM_KEYS) == set(d)
+    assert set(ui.FORM_KEYS) | {"augment"} == set(d)
+    assert d["augment"] == ui.aug.default_augment()
     with pytest.raises(KeyError):
         ui.duplicate_config(store, 999)
     old = store.submit({"name": "v1", "author": "", "in_ch": 1, "N": 128, "lmbda": 2048, "steps": 10})
@@ -997,7 +1002,9 @@ def test_catalogue_coherent():
     assert len(CATALOG) >= 4
     for key, e in CATALOG.items():
         assert key == e.key == ui.safe_name(key)
-        for item in e.files or (e,):    # archive unique, ou liste de fichiers (PCAM)
+        if e.repo_id:                   # dataset Hugging Face : épinglé par sa révision
+            assert re.fullmatch(r"[0-9a-f]{40}", e.revision)
+        for item in () if e.repo_id else e.files or (e,):    # archive unique, ou liste de fichiers (PCAM)
             assert item.url.startswith("https://")
             assert re.fullmatch(r"[0-9a-f]{64}", item.sha256)
         assert e.size_bytes > 0 and e.unpacked_mb > 0 and e.n_images > 0

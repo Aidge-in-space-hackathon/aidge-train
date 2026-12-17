@@ -29,7 +29,7 @@ cd "$DEPLOY_DIR"
 # Réglages propres au serveur (AIDGE_UI_BIND, AIDGE_UI_USERS...), créés à la main, jamais versionnés
 touch .env
 # Clés de l'assistant RAG (LITELLM_MASTER_KEY, NVIDIA_NIM_API_KEY, GROQ_API_KEY, VOYAGE_API_KEY), facultatives :
-# sans elles, la bulle s'affiche désactivée
+# sans elles, la bulle s'affiche désactivée. HF_TOKEN (jeu privé Viveris, facultatif) passe par le même fichier.
 env_files=(--env-file .env)
 if [ -f secrets.env ]; then env_files+=(--env-file secrets.env); fi
 
