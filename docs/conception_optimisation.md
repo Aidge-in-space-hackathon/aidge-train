@@ -185,13 +185,53 @@ Lignes à analyser : `- [(\S+)] (\S+) x(\d+)`.
 Chaque piste demande un cas minimal reproductible avant d'être déposée : ils n'ont pas été recoupés avec les
 tickets existants ni avec une version plus récente d'Aidge.
 
+### 1.7 Recette INT4 simulée (`mixte4`)
+
+Aidge 0.10.1 n'a pas de noyau INT4 sur CPU. Recopier un W4A8 en INT8 met en plus le biais à la mauvaise échelle : **-22 dB**.
+La recette est donc **simulée** (§ 9.10) : poids des convolutions arrondis sur [-7, 7] par canal, première convolution
+gardée en 8 bits, puis mixte INT8 par canal. Le code est dans `ptq.py` (`build_mixed`), le paquet dans `package.py`.
+
+Mesures du spike, même protocole que § 1.3 :
+
+| Recette | Écart de PSNR face au FP32 | Débit |
+| :- | -: | :- |
+| mixte INT8 (MSE, par canal) | -0,006 dB | |
+| mixte INT4 simulé, 8 tuiles | -1,25 dB | +0,003 bpp |
+| mixte INT4 simulé, 52 tuiles | -1,4 dB | |
+
+- La perte de qualité est nette, mais le coût en débit reste faible.
+- Le paquet range les codes INT4 **deux par octet** (`pack_int4`, le premier dans les 4 bits de poids faible). Les codes
+  INT8 gardent au plus 15 niveaux par canal.
+- **Ce n'est pas une mesure matérielle** : le matériel 4 bits reste à valider, et aucun code C INT4 n'existe (§ 12).
+
+### 1.8 Budget mémoire corrigé : pic en tuile 64
+
+La première version de `budget.py` comptait deux tampons pour la GDN : c'était faux. Une GDN gelée garde **trois** tampons
+FP32 vivants (x, x² et la norme), et les activations restent en FP32 autour de la GDN dans toutes les recettes, mixtes
+comprises. Le pic est donc le même pour toutes les recettes.
+
+Mesure par Aidge, tuile 64 : **1 536 Kio** pour N=128 et **768 Kio** pour N=64. Ces chiffres remplacent ceux du § 1.4 pour
+le pic : la table du § 1.4 sous-estime le pic.
+
+Conséquence attendue : le badge **BRAM** vaut **« non »** en tuile 64, pour N=64 comme pour N=128 (BRAM de 615 Kio). La
+quantification réduit les poids, pas le pic. Ce n'est pas une erreur de l'outil.
+
+### 1.9 Élagage mesuré
+
+Sur N=128, élaguer vers N'=64 ou N'=96 **sans récupération** coûte **13,5 à 16 dB** de PSNR. La récupération (job
+`recuperation`, § 9.4) est donc indispensable avant toute mesure de qualité.
+
+Le checkpoint élagué ne porte pas la clé `roundtrip`. Sinon le banc le prendrait pour un modèle validé de bout en bout,
+alors qu'il n'a pas été réentraîné.
+
 ---
 
 ## 2. Décisions
 
 1. **Trois recettes de précision.** `fp32` (référence), `int8` (tentative sur le graphe entier, qui finit en
    `sans_effet` en 0.10.1) et `mixte` (convolutions INT8, GDN flottante). La première et la dernière donnent des
-   variantes utilisables.
+   variantes utilisables. **Mise à jour (v2)** : `int8` n'est plus proposée (elle se relit seulement, § 9), et `mixte4`
+   (INT4 simulé, § 1.7) s'ajoute à `fp32` et `mixte` dans `RECIPES`.
 2. **Persistance par recette, pas par graphe.** Une variante se reconstruit depuis le checkpoint, la config et
    `calib.npz` (les tuiles de calibration elles-mêmes, pour ne pas dépendre d'un jeu qui changerait). On n'utilise
    pas `load_model_folder`, qui ne marche pas sur le mixte et charge un fichier pickle.
@@ -285,7 +325,7 @@ export:
 | Champ | Règle |
 | :- | :- |
 | `tile` | C égal à `in_ch` du checkpoint, H et W multiples de `pad_multiple` (16), 16 ≤ côté ≤ 1024 |
-| `recipes` | sous-ensemble non vide de `fp32`, `int8`, `mixte` ; `fp32` est ajouté s'il manque (il sert de référence) |
+| `recipes` | sous-ensemble non vide de `fp32`, `mixte`, `mixte4` (`int8` est lue mais retirée de l'offre) ; `fp32` est ajouté s'il manque (il sert de référence) |
 | `ptq.bits` | 8 uniquement, avec un message qui donne la raison |
 | `ptq.clipping` | `MAX`, `MSE` ou `KL` (`KL` a donné de moins bons résultats et reste proposé) |
 | `ptq.n_calibration` | 1 à 512 |
@@ -477,55 +517,133 @@ automatiquement.
 ## 9. Interface `ui_optim.py`
 
 Fonctions pures et adaptateurs Gradio fins, comme `ui_training.py`, avec les aides `ui_style` (`intro`, `card`, `hint`).
-Le public : des étudiants de l'équipe, pas forcément experts en quantification ni en Aidge. D'où un parcours en cinq
-étapes numérotées, une phrase d'explication par recette, réglage et métrique, des états vides qui disent quoi faire et une
-aide repliée (`HELP_MD` : quantifier, PTQ, GDN, calibration, écrêtage, tuile, BRAM, Δ, BD-rate, export vérifié, LoCod).
+Le public : des étudiants de l'équipe, pas forcément experts en quantification ni en Aidge. Le parcours tient en quatre
+étapes numérotées : choisir un modèle (1), agir sur une branche de son arbre (2), suivre les jobs (3), comparer les
+variantes (4). Une aide repliée (`HELP_MD`) explique le vocabulaire (branche, quantifier, élaguer, INT4, budget, BD-rate, LoCod).
 
-Disposition, de haut en bas : bandeau (`optim_banner` : worker, et Aidge absent de l'environnement de l'interface), puis
-à gauche **1. Modèle à optimiser**, **2. Recette**, **3. Analyser ou lancer** ; à droite la carte **Analyse** et
-**4. Suivre les optimisations**, visible sans défiler après « Lancer » ; en dessous **5. Comparer les variantes**,
-**Télécharger le code** et l'aide.
+### 9.1 Disposition
 
-- **Formulaire** : modèles (niveaux, le premier coché d'office ; `sources_hint` sans checkpoint renvoie vers 1. Entraîner),
-  recettes expliquées (`RECIPE_CHOICES`, **mixte seule cochée par défaut**, fp32 toujours ajoutée par la config et dite telle),
-  jeu de calibration (`calibration_hint`), tuile (`TILE_LABELS`, 64 conseillée). Dans « Réglages avancés », replié : clipping
-  (`CLIPPING_CHOICES`, expliqués), par canal, nombre de tuiles de calibration et d'images, export et compilation, série
-  indicative. Nom de la série et auteur à l'étape 3, à côté des boutons. Aucune recette cochée : refus avec un message.
-- **Analyser** (`analysis_config` : le premier checkpoint coché, dit tel quel s'il y en a plusieurs) : verdict en tête (poids et
-  pic de la recette mixte dans la BRAM ou non), opérateurs (dont `Sqrt` non pris en charge), pic mémoire et poids face à la
-  BRAM, et phrase d'explication. Aidge absent : message clair (`friendly_error`) au lieu de la trace Python.
-- **Lancer** : un job par niveau coché. Le message (`launch_message`) donne les numéros et dit où suivre ; le menu du suivi se
-  place sur le premier job déposé : l'utilisateur reste dans l'onglet, et le suivi est à côté du formulaire.
-- **Suivi des optimisations** (jobs `optim` seulement), rafraîchi toutes les `REFRESH_S` secondes comme Suivre :
-  - `optim_jobs_table(store)` : colonnes `JOBS_COLUMNS` (n°, nom, auteur, statut, λ, N, tuile, recettes, progression,
-    étape en cours, créé le, terminé le). La progression est `last_step / steps` (étapes du pipeline, § 5), l'étape en
-    cours est la dernière métrique `stage` du job (`current_stage`). Pas de temps restant : les étapes n'ont pas la même durée.
-  - Sélection d'un job (`job_choices(store, "optim")`) : `optim_job_details` renvoie la synthèse (`optim_job_summary` :
-    statut, étape, checkpoint, tuile, recettes, calibration, dates, verdict par recette de `report.json`, erreur, et la cause
-    en clair si le worker n'a pas Aidge), la fin de `train.log`, le tableau synthétique des variantes **de ce job** et ses
-    fichiers (zip de l'export C++, `main.c` pour LoCod), présélectionnés dans « Télécharger le code ». Aucun job : `NO_JOB_YET`
-    dit de régler les étapes 1 à 3 puis de cliquer sur Lancer.
-  - **Annuler** (case de confirmation) et **Relancer** : `cancel_job` et `requeue_job` de `ui_training`, mêmes règles que
-    Suivre. Une optimisation annulée s'arrête à la fin de l'étape en cours ; relancée, elle recommence depuis le début (§ 5).
-  - Les rapports (alertes, tableau de toutes les variantes, BD-rate, liste de tous les fichiers) sont relus quand l'ensemble
-    des optimisations terminées change, ou sur « Actualiser ».
-- **5. Comparer les variantes**, tous les rapports, jobs et ligne de commande (`--config`, sans job dans la base) :
-  - **Tableau synthétique** (`summary_table`, colonnes `SUMMARY_COLUMNS`) : origine (« n°12 » ou « ligne de commande »), série,
-    λ, modèle (N et tuile), recette, **verdict** (`results.variant_verdict` : utilisable, SANS EFFET, ÉCHEC et sa raison),
-    mémoire de travail et poids dans le FPGA en % de la BRAM, Δ débit et Δ PSNR (« référence » pour fp32), état de l'export
-    C++ en clair (`results.export_text` : « vérifié : 100 % identique à Aidge », « faux : … », « produit, non vérifié (pas de
-    g++) ») et du fichier LoCod (`results.locod_text`).
-  - **BD-rate** face à fp32 (ou « n niveaux sur 4 », ou « courbe non monotone » dans la colonne raison), mention « série
-    indicative », et une phrase qui dit comment l'obtenir quand il manque (`bd_hint`).
-  - Replié dans « Détails » : écarts point par point et **tableau complet** (`variants_table`, colonnes `TABLE_COLUMNS` :
-    nœuds, pic, poids, Δbpp, ΔPSNR, taille du binaire, état de l'export, taux de symboles identiques face à Aidge et, pour
-    information, face à PyTorch).
-  - Aucun rapport : `results_hint` dit que les variantes s'afficheront à la fin d'une optimisation.
-- **Alerte** quand `int8` est `sans_effet` : « Aidge 0.10.1 ne sait pas quantifier la GDN : le graphe n'a pas changé. Ce n'est
-  pas une erreur de votre part : la recette mixte garde la GDN en flottant et quantifie les convolutions. » Les variantes en
-  échec sont listées sous elle, avec leur raison.
-- **Téléchargement** : une seule zone, « Télécharger le code », dont le menu liste les fichiers de tous les rapports (jobs et
-  ligne de commande), du plus récent au plus ancien. Choisir un job dans le suivi y présélectionne son premier fichier.
+De haut en bas : bandeau (`optim_banner` : worker, et Aidge absent de l'environnement de l'interface). À gauche, la carte
+**1. Modèle** (menu groupé) et la carte **2. Action sur la branche** (branche, action, recettes, tuile, estimation, boutons).
+À droite, **Arbre des branches**, **Carte de la branche** (jauges) et **Analyse et budget mémoire**. En dessous,
+**3. Suivre les optimisations**, puis **4. Comparer les variantes**, **Télécharger le code** et l'aide.
+
+### 9.2 Modèle et branche
+
+- Le menu **Modèle** (`group_choices` de `optim/sources.py`) regroupe les checkpoints par famille : fine-tunés, élagués, puis
+  anciens Ballé 2017 en fin de liste (`LEGACY_GROUP`). Choisir un modèle fixe sa branche de travail (`branch_of_model`).
+  Sans aucun checkpoint, `sources_hint` renvoie vers **1. Fine-tuner**.
+- Le menu **Branche sélectionnée** liste les nœuds de l'arbre. Une action s'applique à la branche choisie, et au modèle de
+  l'étape 1 à défaut (`current`).
+
+### 9.3 Arbre des branches (`optim/tree.py`)
+
+`tree_svg` rend un SVG à partir des nœuds construits depuis les sources (`sources.py`) et les rapports (`results.py`). Chaque
+type a une forme, une étiquette écrite et une couleur (`STYLES`), pour que la couleur ne porte jamais seule l'information :
+
+| Type | Forme | Étiquette |
+| :- | :- | :- |
+| pré-entraîné (référence CompressAI) | pastille | PRÉ-ENTRAÎNÉ |
+| fine-tuné | cercle | FP32 |
+| élagué | carré | ÉLAGUÉ |
+| variante quantifiée | losange | QUANTIFIÉ |
+
+- `bram_badge` ajoute à chaque variante un badge **BRAM** : « oui » si son pic d'activations tient dans la BRAM du budget,
+  « non » sinon (§ 1.8 : c'est le cas de toutes les variantes en tuile 64 à N=64 comme à N=128).
+- Les noms (run, série) passent par `esc` (html.escape) avant d'entrer dans le HTML. Les libellés sont tronqués à `LABEL_MAX`
+  (30 caractères).
+- Le menu **Branche sélectionnée** (`node_choices`) reprend l'arbre dans son ordre, avec une indentation par niveau.
+
+### 9.4 Actions
+
+Trois actions, choisies par le bouton radio **Action** (`ACTIONS`). `on_action` n'affiche que les réglages de l'action choisie.
+
+- **Quantifier** : cocher une ou plusieurs recettes (`RECIPE_CHOICES`). **fp32** est la référence, toujours calculée ;
+  **mixte** (INT8 par canal, GDN flottante) est proposée par défaut ; **mixte INT4 simulé** est décrite au § 1.7. Réglages
+  visibles : tuile (64 conseillée), images de calibration, écrêtage MSE par défaut (`CLIPPING_CHOICES`), quantification par
+  canal, 32 tuiles de calibration, 24 images Kodak, export C++ et vérification. Chaque job part dans la file (`optim`).
+- **Élaguer** : cible **N' = 96 ou 64** canaux cachés (`PRUNE_TARGETS`). L'élagage (`prune.prune`) écrit d'abord le
+  checkpoint élagué : N' canaux cachés, M inchangé, multiple de 8, base factorisée seulement. Puis
+  `prune.create_recovery_job` met en file le **job de récupération** (préréglage `recuperation` : base, quality, λ et
+  `init_from` viennent du checkpoint élagué). C'est un entraînement : il apparaît dans **2. Suivre**, pas dans l'onglet 5.
+- **Exporter le paquet** : `package.build_package` écrit `paquet.zip` dans le dossier de résultats de la variante. Il contient
+  `encodeur.onnx` (FP32, axes dynamiques), `poids_quantifies.npz` (codes entiers par convolution et leurs échelles, biais et
+  GDN en FP32), `manifest.json`, et l'export C++ et `main.c` s'ils existent. La recette est celle de `pick_recipe` : mixte
+  INT4 si elle a réussi, sinon mixte, sinon fp32. Le paquet va sur la carte, dans le dépôt **aidge-board**.
+
+**Estimation et lancement.** Le bouton **Lancer** est l'unique bouton d'action : il exécute l'action choisie sur la branche.
+Au-dessus, `estimate_markdown` calcule en direct, sans rien lancer, le poids et le pic de chaque recette face aux budgets DDR
+et BRAM. **Analyser**, à côté, reste un sous-processus court qui vérifie les opérateurs avec Aidge (`analysis_config`,
+`analyze`) : quelques secondes, rien n'est enregistré. Aidge absent : message clair (`friendly_error`), pas la trace Python.
+
+### 9.5 Carte de la branche et jauges
+
+`branch_card` affiche les mesures de la branche choisie, face à son parent. Deux jauges (`gauge_html`) :
+
+- **DDR** : poids plus pic dépassent-ils le budget ? Budget réglable dans « Réglages avancés », **256 Mo** par défaut, sur les
+  512 Mo de DDR3 partagée de la PYNQ-Z2 (`DEFAULT_DDR_BUDGET_MB`).
+- **BRAM** : le pic d'activations dépasse-t-il la mémoire rapide du FPGA ? **615 Kio** par défaut, la BRAM du Zynq-7020
+  (`DEFAULT_BRAM_KIB`). Les poids vivent en DDR dans ce calcul (`budget.variant_budget`).
+
+Au-delà de 100 %, cela ne tient pas. **Analyse et budget mémoire** donne le tableau `budget.budget_table` (tailles de tuile
+64, 128, 256 et image entière 2352 × 1728, pour les variantes de référence N128, N96, N64 et hyperprior N128) et son verdict.
+
+### 9.6 Suivi des optimisations (étape 3)
+
+Jobs `optim` seulement, rafraîchis comme Suivre :
+
+- `optim_jobs_table` : colonnes `JOBS_COLUMNS` (n°, nom, auteur, statut, λ, N, tuile, recettes, progression, étape en cours,
+  créé le, terminé le). La progression est `dernière étape / étapes` (§ 5) ; l'étape en cours est la dernière métrique
+  `stage` (`current_stage`). Pas de temps restant : les étapes n'ont pas la même durée.
+- **Optimisation à examiner** (`job_choices(store, "optim")`) : `optim_job_summary` (statut, étape, checkpoint, tuile,
+  recettes, calibration, dates, verdict par recette, erreur, cause en clair si le worker n'a pas Aidge), fin de `train.log`,
+  tableau des variantes **de ce job**, et fichiers présélectionnés dans « Télécharger le code ». Aucun job : `NO_JOB_YET`.
+- **Annuler** (case de confirmation) et **Relancer** : `cancel_job` et `requeue_job` de `ui_training`. Une optimisation
+  annulée s'arrête à la fin de l'étape en cours ; relancée, elle recommence depuis le début (§ 5).
+- Les rapports sont relus quand l'ensemble des optimisations terminées change, ou sur **Actualiser**.
+
+### 9.7 Comparer les variantes (étape 4)
+
+Toutes les optimisations terminées, y compris celles lancées en ligne de commande (`--config`, sans job dans la base) :
+
+- **Graphique** : PSNR (dB) en fonction de la taille des poids (Kio), une couleur par recette (`chart_rows`, `ScatterPlot`).
+  Il montre le compromis qualité, taille ; un point plus haut et plus à gauche est meilleur.
+- **Alertes** (`alerts_markdown`) : variantes sans effet ou en échec, avec leur raison.
+- **Tableau synthétique** (`summary_table`, colonnes `SUMMARY_COLUMNS`) : origine, série, λ, modèle (N et tuile), recette,
+  **verdict** (`results.variant_verdict`), mémoire de travail et poids dans le FPGA en % de la BRAM, Δ débit et Δ PSNR
+  (« référence » pour fp32), état de l'export C++ (`results.export_text`) et du fichier LoCod (`results.locod_text`).
+- **Détails** (replié) : **BD-rate** face à fp32 (ou « n niveaux sur 4 », ou « courbe non monotone » dans la raison, et
+  mention « série indicative »), écarts point par point, tableau complet `variants_table` (colonnes `TABLE_COLUMNS`, dont
+  les symboles identiques face à Aidge et, pour information, face à PyTorch).
+- Aucun rapport : `results_hint` dit que les variantes s'afficheront à la fin d'une optimisation.
+
+### 9.8 Téléchargement
+
+Une seule zone, « Télécharger le code », dont le menu liste les fichiers de tous les rapports (jobs et ligne de commande),
+du plus récent au plus ancien : zip de l'export C++, `main.c` pour LoCod, paquet. Choisir un job dans le suivi y présélectionne
+son premier fichier.
+
+### 9.9 Outils MCP
+
+- `analyze_optim(checkpoints, tile, recipes, clipping, per_channel, n_calibration, calibration_set, n_images, ddr_budget_mb,
+  bram_kib)` : renvoie en JSON le `rapport` (analyse Aidge) et l'`estimation` (poids et pic par recette face aux budgets).
+- `launch_optim(name, checkpoints, calibration_set, recipes, tile, clipping, per_channel, n_calibration, n_images, export,
+  compile_export, author, indicative, indicative_reason)` : dépose un job par checkpoint, sur la file par défaut.
+- `list_options` (section `optim`) donne les recettes acceptées. `_optim_recipes` refuse toute valeur hors de
+  `RECIPE_CHOICES` : `fp32`, `mixte`, `mixte4`. `int8`, retirée, est refusée.
+- L'élagage et le paquet ne sont pas exposés en MCP dans cette version : ils passent par l'interface.
+
+### 9.10 Recette INT4 simulée (`mixte4`)
+
+Voir aussi § 1.7 pour la mesure. La recette `mixte4` ne fait pas appel à un noyau INT4 : Aidge 0.10.1 n'en a pas sur CPU.
+Elle est simulée en trois temps (`ptq.build_mixed`, `BITS_INT4` = 4) :
+
+1. les poids des convolutions sont arrondis par canal sur [-7, 7], en PyTorch, avec une échelle choisie par minimisation
+   de l'erreur quadratique (facteurs de 0,5 à 1 du maximum du canal, `INT4_SEARCH`) ;
+2. la première convolution reste en 8 bits ;
+3. les autres convolutions suivent la recette mixte INT8 par canal, avec écrêtage MSE (`INT4_CLIPPING`, `INT4_PER_CHANNEL`).
+
+Le paquet range les codes à **deux par octet** (`package.pack_int4`, premier code dans les 4 bits de poids faible).
 
 ---
 
@@ -663,5 +781,15 @@ si la structure change.
 - **Calibration** : avec 16 tuiles 64 x 64, l'erreur brute atteint 5 à 9 sur quelques valeurs. D'où le défaut de 32
   tuiles, sans garantie.
 - **Hyperprior** : hors périmètre, seul Ballé 2017 factorisé est pris en charge.
+- **INT4 simulé seulement** : pas de code C INT4, et le matériel 4 bits n'est pas validé (§ 1.7).
+- **Paquet recalculé depuis le checkpoint** (`ptq.round_weights`) : il n'est pas exactement le graphe Aidge requantifié.
+- **Export C++ et LoCod non vérifiés** sur un modèle fine-tuné, ni sur la recette INT4.
+- **QAT non faite** : l'INT4 est seulement arrondi, sans réentraînement.
+- **Un seul modèle gris mesuré**, à 300 pas. Le RGB n'est pas mesuré.
+- **Fidélité de la recette mixte sur N=64 non mesurée.**
+- **Rendu visuel de l'arbre non vérifié dans un navigateur** (SVG, jauges). Le libellé de la carte « Arbre des branches »
+  dans `ui_optim.py` annonce encore « BRAM oui » à la tuile 64, ce qui contredit le § 1.8 : à corriger dans le code.
+- **Deux tests lents échouent déjà sur `dev` sous Windows** : `test_quantifiabilite_signale_sqrt` (include avec antislash) et
+  `test_export_cpp_compile_et_verifie` (liste d'opérateurs vide). Ils ne sont pas causés par cette refonte.
 
 Hors périmètre : Vivado, mesures sur carte, GDN simplifiée (Johnston et al. 2019), racine en PL. Le notebook n'est pas modifié.

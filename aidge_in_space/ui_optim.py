@@ -30,7 +30,7 @@ from .ui_training import (REFRESH_S, cancel_job, choice_update, dataset_choices,
 
 ## Tailles de tuile proposées (côté).
 TILE_CHOICES = [32, 64, 128, 256]
-## Tuile par défaut : à N=64, poids et activations y tiennent ensemble dans la BRAM.
+## Tuile par défaut (64 pixels). Le pic d'activations mesuré (768 Kio en N64) dépasse la BRAM de 615 Kio : le badge dit « non ».
 DEFAULT_TILE = 64
 ## Choix du menu des tuiles : (libellé, côté).
 TILE_LABELS = [(f"{t} x {t}" + (" (conseillée)" if t == DEFAULT_TILE else ""), t) for t in TILE_CHOICES]
