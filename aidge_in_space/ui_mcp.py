@@ -427,6 +427,17 @@ def restrict_api(demo):
     return demo
 
 
+def local_url(host, port):
+    """! @brief Adresse du serveur MCP vue du processus de l'interface (assistant RAG).
+
+    @param host  Adresse d'écoute ; une écoute sur toutes les interfaces se joint par la boucle locale.
+    @param port  Port de l'interface.
+    @return URL, barre finale comprise (sans elle, Gradio redirige).
+    """
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    return f"http://{f'[{host}]' if ':' in host else host}:{port}/gradio_api/mcp/"
+
+
 def status(host=None, docker=None):
     """! @brief Le serveur MCP doit-il être lancé ?
 

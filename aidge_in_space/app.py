@@ -893,6 +893,7 @@ def main(argv=None):
         print(mcp_message, file=sys.stderr)
     download_kodak()
     discover()
+    ui_assistant.use_mcp(ui_mcp.local_url(host, args.port) if mcp_on else None)
     # mcp_server explicite : GRADIO_MCP_SERVER ne peut pas contourner le garde-fou de ui_mcp.status()
     build(host).queue().launch(server_name=host, server_port=args.port, inbrowser=args.inbrowser,
                                max_file_size=f"{upload_mb}mb", theme=ui_style.THEME,

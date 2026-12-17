@@ -128,6 +128,35 @@ def env_mcp(monkeypatch):
     return monkeypatch
 
 
+def test_adresse_locale_du_serveur():
+    assert ui_mcp.local_url("0.0.0.0", 7860) == "http://127.0.0.1:7860/gradio_api/mcp/"
+    assert ui_mcp.local_url("192.168.1.10", 80) == "http://192.168.1.10:80/gradio_api/mcp/"
+    assert ui_mcp.local_url("::", 7860) == "http://[::1]:7860/gradio_api/mcp/"
+
+
+def test_main_branche_l_assistant_seulement_si_le_mcp_est_lance(env_mcp):
+    from aidge_in_space import app, ui_assistant
+    lance = {}
+
+    class FauxBlocks:
+        def queue(self):
+            return self
+
+        def launch(self, **kwargs):
+            lance.update(kwargs)
+
+    env_mcp.setattr(app, "build", lambda host: FauxBlocks())
+    env_mcp.setattr(app, "download_kodak", lambda: None)
+    env_mcp.setattr(app, "discover", lambda: None)
+    env_mcp.setattr(ui_assistant, "_mcp_url", None)
+    app.main(["--port", "7871"])
+    assert lance["mcp_server"] is False and ui_assistant._mcp_url is None
+    env_mcp.setenv(ui_mcp.ENABLE_VAR, "1")
+    app.main(["--port", "7871"])
+    assert lance["mcp_server"] is True
+    assert ui_assistant._mcp_url == "http://127.0.0.1:7871/gradio_api/mcp/"
+
+
 def test_status_desactive_par_defaut(env_mcp):
     assert ui_mcp.status("127.0.0.1", docker=False) == (False, "")
 
@@ -176,8 +205,17 @@ def test_vrai_serveur_mcp(demo):
                     return tools, jobs, unknown
 
         tools, jobs, unknown = asyncio.run(session())
+        # même serveur, par le client de l'assistant
+        from rag.mcp_tools import make_registry
+        assistant = make_registry(f"{demo.local_url}gradio_api/mcp/")
+        charges = assistant.call("platform_tools", "{}")
+        suivi = assistant.call("list_optim_jobs", "{}")
+        refus = assistant.call("launch_optim", {"name": "serie", "checkpoints": [], "calibration_set": "jeu"})
     finally:
         demo.close()
+    assert set(charges["outils"]) == set(ui_mcp.TOOLS)
+    assert suivi == []
+    assert "checkpoint" in refus["erreur"], refus
     assert set(tools) == set(ui_mcp.TOOLS)
     schema = tools["test_model"].inputSchema
     assert schema["properties"]["level"]["type"] == "integer", schema

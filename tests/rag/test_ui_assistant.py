@@ -65,6 +65,34 @@ def test_respond_streams_then_adds_cited_sources(monkeypatch):
     assert all(s[0] == "" for s in steps)
 
 
+class FakePlatformAgent:
+    options = None
+
+    def __init__(self, **options):
+        FakePlatformAgent.options = options
+
+    def run(self, question, history=None):
+        yield Event("text", "Je regarde.")
+        yield Event("tool", {"name": "platform_tools", "arguments": "{}"})
+        yield Event("tool", {"name": "list_optim_jobs", "arguments": "{}"})
+        yield Event("text", "Aucun job.")
+        yield Event("sources", [])
+
+
+def test_respond_gives_the_platform_tools_only_when_the_mcp_server_runs(monkeypatch):
+    import rag.agent
+    monkeypatch.setattr(rag.agent, "Agent", FakePlatformAgent)
+    monkeypatch.setattr(ua, "_mcp_url", None)
+    list(ua.respond("Où en sont les jobs ?", []))
+    assert FakePlatformAgent.options == {} and "MCP" not in ua.panel_message()
+
+    ua.use_mcp("http://127.0.0.1:7860/gradio_api/mcp/")
+    steps = [s[1][-1]["content"] for s in ua.respond("Où en sont les jobs ?", [])]
+    assert "platform_tools" in FakePlatformAgent.options["registry"].names() and "MCP" in ua.panel_message()
+    assert any("Connexion à la plateforme" in s for s in steps) and any("list_optim_jobs" in s for s in steps)
+    assert steps[-1] == "Je regarde.\n\nAucun job."
+
+
 def test_respond_without_configuration_says_so():
     steps = list(ua.respond("Bonjour", []))
     assert "LITELLM_MASTER_KEY" in steps[-1][1][-1]["content"]

@@ -234,7 +234,7 @@ flowchart LR
 | `AIDGE_UI_BIND` | `127.0.0.1` | sous Docker, adresse de l'hôte qui publie le port 7860 |
 | `AIDGE_MAX_UPLOAD_MB` | `500` | taille maximale d'un dépôt d'images |
 | `AIDGE_ATTENTE_MAX` | `120` | attente maximale du lanceur, en secondes |
-| `AIDGE_UI_MCP` | non défini | `1` : lance le serveur MCP de l'interface (voir ci-dessous) |
+| `AIDGE_UI_MCP` | non défini | `1` : lance le serveur MCP de l'interface (voir ci-dessous) et donne ses outils à l'assistant |
 | `AIDGE_UI_MCP_TRUSTED_AUTH` | non défini | `1` : autorise le MCP sur une interface exposée au réseau, à condition qu'une authentification que les clients MCP savent traverser la protège |
 
 Les variables de l'assistant sont dans la section [Assistant RAG](#assistant-rag). Sous Docker, ces valeurs se placent dans l'environnement ou dans un fichier `.env` (modèle : [`.env.example`](.env.example)), jamais versionné.
@@ -271,6 +271,8 @@ Un client qui ne parle que stdio passe par `npx mcp-remote http://127.0.0.1:7860
 
 **Limite** : `benchmark` et `check_backends` peuvent durer plusieurs minutes ; certains clients MCP abandonnent un appel avant la fin. Commencer par peu d'images et `real_rate` à faux.
 
+**Assistant intégré** : quand le serveur est lancé, la bulle 💬 en devient aussi cliente, sans réglage de plus (voir [Assistant RAG](#assistant-rag)).
+
 ## Assistant RAG
 
 Une bulle 💬, en bas à droite de tous les onglets, ouvre un assistant qui répond aux questions de l'équipe sur le papier de Ballé, l'article ERTS sur Aidge, la documentation d'Aidge 0.10.1 et de LoCod, et les docs de ce dépôt. Il répond en français et cite le fichier et la page de chaque passage utilisé. Si rien de pertinent n'est trouvé, il répond « je ne sais pas ». Il n'utilise que des offres gratuites. Il tourne en local et en production.
@@ -287,13 +289,15 @@ flowchart LR
     R --> B["BM25"]
     R --> C[("Chroma<br/>rag/index/")]
     R --> V["Voyage AI<br/>voyage-4, rerank-2.5-lite"]
+    AG -. "outil platform_tools<br/>(AIDGE_UI_MCP=1)" .-> M["Serveur MCP de l'interface<br/>aidge_in_space/ui_mcp.py"]
     S["rag/sources.yaml"] --> I["Ingestion<br/>rag/ingest.py"] --> C
 ```
 
 - **Sources** : [`rag/sources.yaml`](rag/sources.yaml) est la seule liste de référence. Chaque téléchargement est épinglé (version arXiv, version HAL, tag ou commit Git) et vérifié par SHA-256 : un fichier modifié à la source est refusé. La plaquette et la présentation du challenge, privées, se copient à la main dans `rag/sources/private/`. Elles ne sont ingérées qu'en local, jamais en CI ni dans la graine de vecteurs versionnée.
 - **Découpage** : par section (titres Markdown et reStructuredText, table des matières des PDF), en passages d'environ 800 tokens avec 100 de chevauchement. Chaque passage garde son fichier, sa page et sa section.
 - **Recherche** : BM25 et vecteurs Chroma fusionnés par RRF, rerank Voyage des 8 meilleurs candidats, 5 passages rendus au LLM.
-- **Agent** : il appelle les outils au plus 4 fois. Le registre d'outils ([`rag/tools.py`](rag/tools.py)) ne contient que `search_docs` pour l'instant.
+- **Agent** : il appelle le LLM au plus 4 fois par question, 6 avec la plateforme. Son registre d'outils ([`rag/tools.py`](rag/tools.py)) contient `search_docs`.
+- **Plateforme** : avec `AIDGE_UI_MCP=1`, l'assistant utilise aussi les outils du [serveur MCP](#accès-mcp-pour-les-agents) ([`rag/mcp_tools.py`](rag/mcp_tools.py)) : « Teste le modèle factorisé sur kodim05 », « Où en sont les optimisations ? ». L'en-tête du panneau indique « Outils de la plateforme actifs (MCP) ». Les outils ne sont chargés que si la question les demande, pour ménager les quotas. L'assistant a pour consigne de faire confirmer les paramètres avant de lancer une optimisation ; un job lancé par erreur s'annule dans l'onglet 5. Sans serveur MCP, il ne répond que sur la documentation.
 
 ### Mise en route en local
 
@@ -333,7 +337,7 @@ Le modèle `assistant` du proxy ([`litellm/config.yaml`](litellm/config.yaml)) a
 
 - **Voyage, sans moyen de paiement** : 3 requêtes et 10K tokens par minute. Une question consomme 2 requêtes (embedding et rerank). Au-delà de 3 s d'attente, la question passe en local, avec une recherche de moindre qualité. Sans la graine, l'offre gratuite calcule environ 16 passages par minute, soit une heure pour les quelque 950 passages.
 - **NVIDIA NIM** : endpoint gratuit « Prototype », régi par les conditions d'essai NVIDIA, prévu pour le prototypage et non pour la production. Le débit et la durée de l'offre peuvent changer sans préavis.
-- **Groq** : environ 8K tokens par minute pour gpt-oss-120b. Une question en consomme environ 4K (passages tronqués à 1 200 caractères) : le secours encaisse une à deux questions par minute.
+- **Groq** : environ 8K tokens par minute pour gpt-oss-120b. Une question en consomme environ 4K (passages tronqués à 1 200 caractères) : le secours encaisse une à deux questions par minute. Une demande qui utilise les outils de la plateforme en consomme bien plus (environ 20K en cinq appels au LLM) : elle dépend de NVIDIA NIM, et échouera probablement sur le secours avec un message de quota.
 - **Exposition** : ces quotas sont partagés par toute l'équipe. La bulle est donc désactivée dès que l'interface est joignable depuis le réseau sans authentification devant. LiteLLM n'est jamais publié.
 - **Licence** : PyMuPDF, qui lit les PDF, est sous licence AGPL-3.0, ce qui reste compatible tant que le dépôt et l'image restent publics.
 
