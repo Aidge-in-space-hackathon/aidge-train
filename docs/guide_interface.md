@@ -171,10 +171,10 @@ Le réglage par défaut convient pour commencer : miroirs horizontal et vertical
 - **Probabilité** : la part des images qui la reçoivent.
 - **Intensité** : son ampleur, par exemple l'angle maximal d'une rotation libre. L'unité est écrite sous le curseur.
 - **Bruit gaussien** et **Flou gaussien** : désactivés. Ils rendent les images plus difficiles à compresser sans que le test le soit, ce qui fausse la mesure du débit. N'activez-les que pour une raison précise.
-- Il n'y a pas de case « recadrage aléatoire » : sur des tuiles de 64 px, elle ne changerait rien.
+- Il n'y a pas de recadrage aléatoire seul : sur des tuiles de 64 px il ne changerait rien. La case « Recadrage et zoom » existe, désactivée par défaut.
 - **Aperçu** : affiche 8 morceaux du jeu choisi, transformés comme à l'entraînement avec la graine du formulaire. Avant de lancer, c'est le moyen le plus sûr de vérifier que les variantes restent crédibles.
 
-Les réglages sont enregistrés avec le job. Un job lancé avant cette version garde le comportement d'avant (miroirs seulement). **Dupliquer la configuration** ne recopie pas l'augmentation : réglez-la à nouveau.
+Les réglages sont enregistrés avec le job. Un job enregistré avant cette version reçoit les miroirs horizontal et vertical à 50 %, facteur 1 : les transformations sont tirées image par image et les lots sont tirés sans remise, époque par époque, donc les images augmentées ne sont pas exactement les mêmes qu'avant (la nature des transformations ne change pas). **Dupliquer la configuration** recopie ces réglages.
 
 ## 4. Suivre le fine-tuning (onglet 2. Suivre)
 
@@ -232,7 +232,7 @@ Sélectionnez d'abord le job dans le menu « Entraînement à examiner ».
 - **Télécharger en ONNX** : le bouton « Convertir en ONNX et télécharger », sous le `.pt`, convertit l'encodeur du job choisi (la partie embarquée, GDN gelées, celle qu'Aidge importe) et lance le téléchargement. La conversion n'a lieu qu'au clic et prend quelques secondes ; le fichier est ensuite réutilisé tant que le checkpoint ne change pas. Entrée `image` (1 x C x H x W, valeurs entre 0 et 1, H et W libres, multiples de 16), sortie `latent` (avant arrondi). Le décodeur et le modèle d'entropie n'y sont pas : gardez le `.pt` pour décompresser.
 - **Annuler** : ouvrez la section « Annuler cet entraînement », cochez « Je confirme l'annulation », puis cliquez sur **Annuler**. Un job en attente est annulé aussitôt. Un job en cours sauvegarde son avancement puis s'arrête dans les secondes qui suivent.
 - **Relancer** : disponible pour un job En échec, Annulé ou Interrompu. Le job repart dans la file et **reprend à son dernier point de sauvegarde**, sans refaire ce qui est déjà fait. Si le job échoue de nouveau, lisez le message d'erreur dans le résumé. Les anciens jobs (« historique (Ballé 2017) ») ne peuvent pas être relancés : le bouton est refusé avec un message.
-- **Dupliquer la configuration** : copie les réglages du job dans l'onglet 1. Fine-tuner (le nom reçoit « (copie) »), pour en lancer un nouveau en changeant une valeur. L'augmentation n'est pas recopiée : réglez-la à nouveau. Si le jeu d'images ou le split d'origine n'existe plus, un avertissement vous demande d'en choisir un autre.
+- **Dupliquer la configuration** : copie les réglages du job dans l'onglet 1. Fine-tuner (le nom reçoit « (copie) »), pour en lancer un nouveau en changeant une valeur. L'augmentation est recopiée aussi (pour un job enregistré avant cette version : les miroirs à 50 %). Si le jeu d'images ou le split d'origine n'existe plus, un avertissement vous demande d'en choisir un autre.
 
 ## 6. Tester et valider le modèle (onglets 3 et 4)
 
@@ -247,7 +247,7 @@ Les références disponibles sont JPEG, JPEG 2000, **BPG** et le modèle pré-en
 **Lire les deux débits.** Chaque mesure existe en deux versions. Le **fichier complet** est le poids réel du fichier produit, en-tête du format compris. Le **hors en-tête** ne compte que l'image. Sur une tuile de 64 px, l'en-tête JPEG (environ 600 octets) pèse plus que l'image elle-même : c'est pourquoi **le taux de compression, les gains et le BD-rate de la preuve se calculent hors en-tête**. Dans le tableau de la preuve, la colonne « débit utilisé » indique laquelle des deux versions a servi. Le hors en-tête retire aussi les 9 octets de notre flux : la comparaison reste équitable.
 
 - Un BD-rate négatif veut toujours dire moins de bits à qualité égale.
-- « (repli) » : un ancien fichier de mesures n'a pas la colonne hors en-tête. Le tableau compare alors les fichiers complets, et il le dit.
+- « repli sur le fichier complet : … sans mesure hors en-tête » : le tableau compare alors les fichiers complets, et il nomme les codecs dont la mesure hors en-tête manque (un seul suffit à faire le repli). Pour un ancien fichier de mesures, il dit « campagne sans la colonne hors en-tête ».
 - « refusé : MS-SSIM indisponible » : normal sur des tuiles de 64 px, car le MS-SSIM demande 176 px de côté. Le PSNR reste valable.
 - Le tableau de la preuve donne aussi le débit au plancher de qualité (28 dB de PSNR par défaut). Le jeu `viveris-test` est coché par défaut s'il est installé. Vous pouvez en cocher plusieurs, dans le menu « Jeux de la preuve » à côté du bouton.
 
