@@ -4,6 +4,7 @@
 # Prérequis GPU : NVIDIA Container Toolkit, ou Docker Desktop + WSL2 avec pilote NVIDIA.
 # PC sans carte NVIDIA : le worker ne peut pas démarrer, utiliser le venv (scripts/setup_venv.ps1).
 # AIDGE_UI_BIND, AIDGE_UI_USERS et AIDGE_MAX_UPLOAD_MB : environnement ou fichier .env (jamais versionné).
+# HF_TOKEN (jeu privé Viveris, facultatif) : même endroit, jamais de valeur dans ce fichier.
 # Nom de projet fixe : conserve le volume « aidge-in-space_runs » d'une version à l'autre.
 name: aidge-in-space
 
@@ -29,6 +30,7 @@ services:
       # local, sauf avec AIDGE_UI_MCP_TRUSTED_AUTH=1 (une authentification protège l'accès)
       AIDGE_UI_MCP: ${AIDGE_UI_MCP:-}
       AIDGE_UI_MCP_TRUSTED_AUTH: ${AIDGE_UI_MCP_TRUSTED_AUTH:-}
+      HF_TOKEN: ${HF_TOKEN:-}
       # Assistant RAG (bulle de chat) : proxy LiteLLM du réseau compose, jamais publié sur l'hôte
       LITELLM_BASE_URL: http://litellm:4000
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
@@ -75,6 +77,7 @@ services:
     command: ["python", "-m", "aidge_in_space.worker"]
     environment:
       AIDGE_RUNS_DIR: /runs
+      HF_TOKEN: ${HF_TOKEN:-}
     volumes:
       - .:/workspace
       - runs:/runs

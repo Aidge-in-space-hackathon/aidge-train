@@ -613,7 +613,7 @@ def test_l_onglet_5_suit_un_parcours_en_etapes(tmp_path, monkeypatch):
     blocks = list(_blocks(tab))
     titles = [b.value.split("\n")[0][4:] for b in blocks if isinstance(b, gr.Markdown) and (b.value or "").startswith("### ")]
     assert titles == ["1. Modèle à optimiser", "2. Recette", "3. Analyser ou lancer", "Analyse",
-                      "4. Suivre les optimisations", "5. Comparer les variantes", "Télécharger le code"]
+                      "4. Suivre les optimisations", "Budget mémoire", "5. Comparer les variantes", "Télécharger le code"]
     recipes = next(b for b in blocks if isinstance(b, gr.CheckboxGroup) and b.label == "Recettes")
     assert recipes.value == ["mixte"] and {v for _, v in recipes.choices} == set(config_recipes())
     assert all(not b.open for b in blocks if isinstance(b, gr.Accordion))       # options et aide repliées
@@ -653,7 +653,7 @@ def test_tableau_synthetique_lisible():
 
 def test_etats_vides_et_phrases_d_aide():
     import pandas as pd
-    assert "1. Entraîner" in ui_optim.sources_hint([]) and "4" in ui_optim.sources_hint([("a", "a.pt")])
+    assert "vague 2" in ui_optim.sources_hint([]) and "4" in ui_optim.sources_hint([("a", "a.pt")])
     assert "data/train" in ui_optim.calibration_hint([])
     assert "Aucun résultat" in ui_optim.results_hint([]) and "3. Tester" in ui_optim.results_hint([fake_report()])
     bd_empty = pd.DataFrame(columns=ui_optim.BD_COLUMNS)
@@ -1015,7 +1015,7 @@ def test_menus_relus_d_apres_l_etat_du_serveur(monkeypatch):
     monkeypatch.setattr(ui_optim, "dataset_choices", lambda: [])
     sources, sources_hint, calibration, calibration_hint = ui_optim.menu_updates(["a.pt"], "jeu")
     assert sources["value"] == [] and calibration["value"] is None
-    assert "1. Entraîner" in sources_hint and "Ajouter des images" in calibration_hint     # états vides : quoi faire
+    assert "vague 2" in sources_hint and "Ajouter des images" in calibration_hint     # états vides : quoi faire
 
 
 def test_cli_analyse_et_codes_de_retour_constants():

@@ -37,7 +37,11 @@ def download_kodak(dest=KODAK_DIR):
 
 
 def list_images(folder):
-    """! @brief Images d'un dossier et de ses sous-dossiers, triées par chemin."""
+    """! @brief Images d'un dossier et de ses sous-dossiers, triées par chemin.
+
+    @param folder  Dossier à parcourir (absent : liste vide).
+    @return Chemins dont l'extension figure dans IMAGE_EXTS.
+    """
     return sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in IMAGE_EXTS)
 
 
@@ -55,12 +59,34 @@ def datasets():
             imgs = list_images(d)
             if imgs:
                 out[d.name] = imgs
+    out.update(split_test_sets())
+    return out
+
+
+def split_test_sets():
+    """! @brief Ensembles de test des splits (dossier splits/), comme jeux du banc : « <nom du split> (test) ».
+
+    Un split illisible ou dont les images ne sont pas encore téléchargées est ignoré sans erreur.
+    @return Dictionnaire nom -> liste de chemins (seuls les ensembles non vides sont listés).
+    """
+    from . import splits                       # import tardif : splits n'est utile qu'ici
+    out = {}
+    for path in splits.list_splits():
+        try:
+            s = splits.load_split(path)
+            imgs = splits.split_images(s, "test", warn=lambda msg: None)
+        except (OSError, ValueError):
+            continue
+        if imgs:
+            out[f"{s.name} (test)"] = imgs
     return out
 
 
 def convert(img, mode):
     """! @brief Convertit une image PIL ou un tableau dans le mode demandé.
 
+    Limite connue : une image 16 bits n'est pas remise à l'échelle et sature (l'entraînement, lui,
+    passe par aidge_in_space.training.imaging.to_8bit()).
     @param img   Image PIL ou tableau numpy.
     @param mode  @c "gris" ou @c "rgb".
     @return Tableau uint8, H x W (gris) ou H x W x 3 (rgb).

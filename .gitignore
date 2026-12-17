@@ -231,3 +231,6 @@ docs/html/
 # Assistant RAG : index, cache des embeddings, modèles locaux et sources téléchargées ou privées
 rag/index/
 rag/sources/
+
+# Worktrees des agents Claude Code
+.claude/worktrees/

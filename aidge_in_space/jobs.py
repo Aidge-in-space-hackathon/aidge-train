@@ -1,7 +1,9 @@
-"""! @brief File d'attente SQLite des entraînements (JobStore) : jobs, métriques et battements de cœur des workers.
+"""! @brief File d'attente SQLite (JobStore) : jobs, métriques et battements de cœur des workers.
 
+Un job est un entraînement (@c kind = @c train) ou une optimisation Aidge (@c kind = @c optim).
 Bibliothèque standard uniquement. Trois acteurs se partagent la base : l'interface (soumission, annulation,
-relance), le worker (prise des jobs, statut final) et le processus d'entraînement (progression, métriques).
+relance), le worker (prise des jobs, statut final) et le processus du job, aidge_in_space.train ou
+aidge_in_space.optimize (progression, métriques).
 
 Choix du journal `DELETE` (et non WAL) : la base peut vivre sur un dossier monté depuis Windows dans un
 conteneur Docker, où la mémoire partagée exigée par le mode WAL et les verrous de fichiers ne sont pas
@@ -23,7 +25,7 @@ from pathlib import Path
 
 from . import config
 
-## Codes de retour de python -m aidge_in_space.train.
+## Codes de retour de python -m aidge_in_space.train (repris par aidge_in_space.optimize).
 EXIT_DONE, EXIT_FAILED, EXIT_CONFIG, EXIT_CANCELLED, EXIT_STOPPED = 0, 1, 2, 3, 4
 ## Statuts internes (ASCII).
 STATUSES = ("queued", "running", "done", "failed", "cancelled", "interrupted")
@@ -45,7 +47,7 @@ JOB_KINDS = ("train", "optim")
 BUSY_TIMEOUT_S = 30
 ## Longueur maximale (caractères) du message d'erreur d'un job.
 MAX_ERROR_CHARS = 4000
-## Types de métriques acceptés.
+## Types de métriques acceptés (une optimisation consigne ses étapes en @c eval, avec une clé @c stage).
 METRIC_KINDS = ("train", "eval")
 
 ## Migration de la version 1 vers la version 2 : les jobs existants deviennent des entraînements.
@@ -100,7 +102,7 @@ CREATE TABLE IF NOT EXISTS workers (
 
 @dataclass
 class Job:
-    """! @brief Un job d'entraînement tel que stocké dans la base."""
+    """! @brief Un job (entraînement ou optimisation) tel que stocké dans la base."""
     ## Identifiant (jamais réutilisé ; le checkpoint du job le porte).
     id: int
     ## Statut interne, parmi STATUSES.
@@ -109,15 +111,16 @@ class Job:
     name: str
     ## Auteur (peut être vide).
     author: str
-    ## TrainConfig.to_dict(), relu depuis config_json.
+    ## FinetuneConfig.to_job() ou OptimConfig.to_job(), relu depuis config_json (TrainConfig.to_dict() pour un
+    ## ancien job Ballé 2017, sans clé @c base : voir is_legacy()).
     config: dict
-    ## Nombre de canaux (1 = gris, 3 = RGB).
+    ## Nombre de canaux (1 = gris, 3 = RGB) ; pour une optimisation, ceux du checkpoint source.
     in_ch: int
-    ## Largeur N du modèle.
+    ## Largeur N du modèle (du checkpoint source pour une optimisation).
     N: int
-    ## Compromis débit-distorsion λ.
+    ## Compromis débit-distorsion λ (du checkpoint source pour une optimisation).
     lmbda: float
-    ## Nombre de pas visé.
+    ## Nombre de pas visé ; pour une optimisation, nombre d'étapes du pipeline (optim.config.n_steps()).
     steps: int
     ## Dernier pas consigné (écrit par log_metrics et reset_progress).
     last_step: int
@@ -127,7 +130,7 @@ class Job:
     attempts: int
     ## Nom du worker qui exécute ou a exécuté le job.
     worker: str | None
-    ## Chemin du checkpoint.
+    ## Chemin du checkpoint écrit par un entraînement (None pour une optimisation).
     ckpt_path: str | None
     ## Message d'erreur (échec ou interruption).
     error: str | None
@@ -169,24 +172,34 @@ def _is_number(v) -> bool:
 
 
 def _max_run_id(ckpt_dir: Path) -> int:
-    """! @brief Plus grand N des checkpoints bls2017_*_run{N}.pt d'un dossier.
+    """! @brief Plus grand N des checkpoints bls2017_*_run{N}.pt et bmshj2018-*_ft{N}.pt d'un dossier.
     @param ckpt_dir Dossier des checkpoints (peut ne pas exister).
     @return Le plus grand N trouvé, 0 s'il n'y en a pas.
     """
     best = 0
     try:
-        names = [p.name for p in Path(ckpt_dir).glob("bls2017_*_run*.pt")]
+        names = [p.name for p in Path(ckpt_dir).glob("*.pt")]
     except OSError:
         return 0
     for name in names:
-        m = re.fullmatch(r"bls2017_.*_run(\d+)\.pt", name)
+        m = re.fullmatch(r"bls2017_.*_run(\d+)\.pt", name) or re.fullmatch(r"bmshj2018-.*_ft(\d+)\.pt", name)
         if m:
             best = max(best, int(m.group(1)))
     return best
 
 
+def is_legacy(job: Job) -> bool:
+    """! @brief Vrai pour un ancien entraînement Ballé 2017 (depuis zéro) : job @c train sans clé @c base.
+
+    Un tel job reste lisible (« historique (Ballé 2017) ») mais ne peut plus être relancé.
+    @param job Job de la base.
+    @return True pour un job historique.
+    """
+    return job.kind == "train" and isinstance(job.config, dict) and "base" not in job.config
+
+
 class JobStore:
-    """! @brief Accès à la base des jobs d'entraînement (une connexion par opération)."""
+    """! @brief Accès à la base des jobs (une connexion par opération)."""
 
     def __init__(self, db_path: str | Path | None = None):
         """! @brief Ouvre (et crée si besoin) la base.
@@ -240,7 +253,10 @@ class JobStore:
             con.close()
 
     def _init_schema(self) -> None:
-        """! @brief Crée le schéma si la base est neuve et amorce l'AUTOINCREMENT sur les checkpoints existants.
+        """! @brief Crée le schéma si la base est neuve, ou migre une base de version 1 vers SCHEMA_VERSION.
+
+        Une base neuve amorce l'AUTOINCREMENT sur les checkpoints @c _run{N} existants, pour qu'un nouveau
+        job n'écrase jamais le checkpoint d'un ancien. La migration ajoute la colonne @c kind.
         @throws RuntimeError Si user_version dépasse SCHEMA_VERSION.
         """
         con = self._connect()
@@ -294,7 +310,7 @@ class JobStore:
 
     def submit(self, config: dict, kind: str = "train") -> int:
         """! @brief Insère un job en file d'attente.
-        @param config TrainConfig.to_dict() ou OptimConfig.to_job() ; clés name, author, in_ch, N, lmbda, steps obligatoires.
+        @param config FinetuneConfig.to_job() ou OptimConfig.to_job() ; clés name, author, in_ch, N, lmbda, steps obligatoires.
         @param kind Type du job, parmi JOB_KINDS.
         @return L'identifiant du job.
         @throws ValueError Type inconnu, clé absente ou mal typée, nom vide, steps < 1, config non sérialisable en JSON.
@@ -514,15 +530,21 @@ class JobStore:
                 (status, time.time(), None if error is None else error[:MAX_ERROR_CHARS], job_id))
 
     def requeue(self, job_id: int) -> None:
-        """! @brief Remet en file un job en échec, annulé ou interrompu (même id : reprise du checkpoint).
+        """! @brief Remet en file un job en échec, annulé ou interrompu, sous le même id.
+
+        Un fine-tuning reprend alors de son checkpoint ; une optimisation repart de zéro. Un ancien
+        entraînement Ballé 2017 (is_legacy()) n'est plus relançable.
         @param job_id Identifiant du job.
-        @throws ValueError Si le job est en attente, en cours ou terminé.
+        @throws ValueError Si le job est en attente, en cours, terminé, ou si c'est un ancien entraînement Ballé 2017.
         @throws KeyError Si le job est inconnu.
         """
         with self._write() as con:
             status = self._require(con, job_id)["status"]
             if status not in REQUEUE_FROM:
                 raise ValueError(f"le job {job_id} ne peut pas être relancé (statut {STATUS_LABELS[status]})")
+            if is_legacy(_row_to_job(con.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())):
+                raise ValueError(f"le job {job_id} est un ancien entraînement Ballé 2017 (historique) : il ne peut "
+                                 f"plus être relancé ; utilisez la branche aidge-train-V1, ou lancez un fine-tuning")
             con.execute(
                 "UPDATE jobs SET status = 'queued', queued_at = ?, error = NULL, started_at = NULL, "
                 "finished_at = NULL, heartbeat_at = NULL, worker = NULL, cancel_requested = 0 WHERE id = ?",

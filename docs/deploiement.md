@@ -33,7 +33,10 @@ LITELLM_MASTER_KEY=sk-...        # clé au choix, partagée par le proxy LiteLLM
 NVIDIA_NIM_API_KEY=...
 GROQ_API_KEY=...
 VOYAGE_API_KEY=...               # facultative : sans elle, recherche locale seulement
+HF_TOKEN=hf_...                  # facultatif : jeu privé Viveris (voir plus bas)
 ```
+
+`HF_TOKEN` est un jeton Hugging Face en lecture seule, d'un compte autorisé à lire le dataset privé Viveris, idéalement limité à ce seul dataset. Il est transmis aux services `app` et `worker` ; sans lui, tout fonctionne sauf l'installation du jeu « viveris » depuis « Ajouter des images ». En local, le définir dans `.env` ou dans l'environnement. Ne jamais l'écrire dans le dépôt, qui est public. L'installation prend environ 15 minutes ; le train est rangé dans `data/train/viveris/`, le test officiel dans `data/viveris-test/`, et les fichiers en cours de téléchargement dans `outputs/telechargements/`, ce qui permet de reprendre après une coupure.
 
 Le service `litellm` n'est publié sur aucun port. L'interface étant exposée sur le réseau, la bulle reste désactivée tant que `.env` ne contient pas `AIDGE_ASSISTANT_TRUSTED_AUTH=1`, qui atteste qu'Authelia protège l'accès : sans authentification, n'importe qui joignant l'interface consommerait les quotas d'API. L'index de l'assistant est construit au premier démarrage, en arrière-plan, dans le volume `aidge-train-prod_cache` : il est gardé d'une version à l'autre.
 
@@ -73,4 +76,4 @@ Le plus propre reste un `git revert` sur `main`, qui redéploie la version corri
 
 L'onglet Optimisation Aidge fait passer la base des jobs à la version 2 du schéma (colonne `kind`), au premier démarrage de cette version. C'est automatique et sans perte : les jobs existants deviennent des entraînements. **Mais il n'y a pas de retour arrière** : une image antérieure refuse une base plus récente qu'elle (`RuntimeError`, `user_version` trop élevé), et ne démarre donc plus sur le volume `aidge-train-prod_runs`. Cela vaut pour le retour automatique de `deploy.sh` comme pour les deux procédures ci-dessus : une fois la base migrée, revenir à une image plus ancienne échoue. Ce choix est assumé. Pour revenir quand même à une telle image, il faut d'abord remettre une sauvegarde du volume, faite avant la migration, en acceptant de perdre les jobs créés depuis.
 
-Par ailleurs, l'image contient maintenant `g++`, qui sert à compiler et vérifier les exports C.
+Par ailleurs, l'image contient maintenant `g++`, qui sert à compiler et vérifier les exports C. L'image contient aussi `bpgenc` et `bpgdec` (codec BPG, libbpg 0.9.8 compilée dans une étape de build du Dockerfile ; seuls les deux exécutables sont copiés). Le fine-tuning ne migre pas la base : les jobs gardent leur `kind` et les anciens jobs restent lisibles sans pouvoir être relancés, donc aucune nouvelle migration à prévoir.

@@ -5,6 +5,8 @@ tous les agents : signatures, types, valeurs par défaut, exceptions, codes de r
 format des checkpoints. Un agent qui a besoin de s'en écarter le signale dans son compte rendu au lieu
 de changer le contrat de son côté.
 
+> **Remplacé pour la partie modèle** par `docs/conception_finetuning.md` (fine-tuning bmshj2018, `FinetuneConfig`, splits, checkpoints). Ce document reste la référence pour la file SQLite, le worker, les codes de retour et la reprise. Les sections décrivant l'entraînement from scratch Ballé 2017 ne s'appliquent plus.
+
 Conventions rappelées (voir `CLAUDE.md`) : tout est en français ; chaque module, classe, fonction et
 méthode de `aidge_in_space/` a une docstring `"""! @brief ...` (`@param`, `@return`, `@throws`,
 `@copydoc aidge_in_space.x.y`) et chaque constante, attribut ou champ de dataclass un commentaire

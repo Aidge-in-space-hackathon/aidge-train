@@ -143,8 +143,8 @@ def sources_hint(sources):
     @return Texte Markdown.
     """
     if not sources:
-        return ("**Aucun modèle Ballé 2017 entraîné n'est disponible.** Entraînez-en un dans **1. Entraîner** (ou copiez un "
-                "`.pt` dans `outputs/checkpoints/`) : il apparaîtra ici à la prochaine ouverture de l'onglet.")
+        return ("**Aucun modèle Ballé 2017 n'est disponible.** Cet onglet n'optimise encore que les anciens checkpoints "
+                "Ballé 2017 (copiez un `.pt` dans `outputs/checkpoints/`) ; les modèles fine-tunés y arrivent en vague 2.")
     return ("Un job par modèle coché. Cochez plusieurs λ du même entraînement pour obtenir une courbe, et au moins 4 pour "
             "un BD-rate.")
 
@@ -156,7 +156,7 @@ def calibration_hint(datasets):
     @return Texte Markdown.
     """
     if not datasets:
-        return ("**Aucun jeu d'images dans `data/train/`.** Ajoutez-en un dans **1. Entraîner**, section « Ajouter des "
+        return ("**Aucun jeu d'images dans `data/train/`.** Ajoutez-en un dans **1. Fine-tuner**, section « Ajouter des "
                 "images » (le jeu DFKI lunaire est le plus proche du rover).")
     return "Aidge observe ces images pour régler les entiers : prenez-les proches de ce que verra le rover."
 
@@ -206,8 +206,12 @@ def friendly_error(message):
 
 def build_config(name, author, checkpoint, codec, in_ch, tile_side, recipes, clipping, per_channel, n_calibration,
                  calibration_set, n_images, export, compile_export, indicative=False, indicative_reason=""):
-    """! @brief Configuration d'optimisation depuis le formulaire.
+    """! @brief Configuration d'optimisation depuis le formulaire, pour un seul checkpoint.
 
+    Les paramètres sont ceux de launch_jobs(), sauf ceux du checkpoint, déjà résolus par list_sources() :
+    @param checkpoint  Chemin du checkpoint (relatif au dépôt si possible).
+    @param codec       Identifiant du codec d'origine.
+    @param in_ch       Canaux du checkpoint, qui deviennent ceux de la tuile.
     @return OptimConfig validée.
     @throws ValueError si un champ est invalide (message affichable tel quel).
     """
@@ -227,6 +231,9 @@ def build_config(name, author, checkpoint, codec, in_ch, tile_side, recipes, cli
 def _checked_sources(checkpoints, sources):
     """! @brief Sources des checkpoints cochés, dans l'ordre.
 
+    @param checkpoints  Chemins cochés.
+    @param sources      Résultat de list_sources() ; None : lu à l'appel.
+    @return Dictionnaires de list_sources() correspondants.
     @throws ValueError si rien n'est coché ou si un checkpoint est inconnu.
     """
     if not checkpoints:
@@ -488,7 +495,12 @@ def results_hint(reports):
 
 
 def _series_levels(reports, recipe):
-    """! @brief Niveaux d'une série pour le BD-rate : pour chaque job, la variante et le FP32 du même checkpoint."""
+    """! @brief Niveaux d'une série pour le BD-rate : pour chaque job, la variante et le FP32 du même checkpoint.
+
+    @param reports  Rapports de la série.
+    @param recipe   Recette comparée au FP32.
+    @return Entrée de aidge_in_space.optim.evaluate.bd_series() ; les jobs sans variante utilisable sont omis.
+    """
     levels = []
     for report in reports:
         v, fp32 = report["variants"].get(recipe, {}), report["variants"].get("fp32", {})
@@ -675,6 +687,37 @@ def done_optim_jobs(store):
     return {j.id for j in visible_jobs(store, "optim") if j.status == "done"}
 
 
+def build_budget_section(o_sources):
+    """! @brief Section « Budget mémoire » : tient-il dans la DDR et la BRAM ? (bloc séparé, appelé par build_tab()).
+
+    @param o_sources  CheckboxGroup des modèles cochés à l'étape 1.
+    """
+    from .optim import budget
+
+    def compute(checkpoints, ddr, bram):
+        """! @brief Adaptateur : tableau et verdict, erreur de budget en message simple."""
+        try:
+            rows, verdict = budget.budget_for_sources(checkpoints, list_sources(), ddr, bram)
+        except ValueError as e:
+            raise gr.Error(str(e))
+        return rows, verdict
+
+    with ui_style.card("Budget mémoire", "Calcul instantané, sans lancer Aidge : la mémoire de la carte suffit-elle ? "
+                       "Les modèles cochés à l'étape 1 sont suivis de quatre modèles de référence."):
+        with gr.Row():
+            b_ddr = gr.Number(budget.DEFAULT_DDR_BUDGET_MB, label="DDR disponible (Mo)", minimum=1,
+                              info="Part des 512 Mo de la carte réservée au modèle.")
+            b_bram = gr.Number(budget.DEFAULT_BRAM_KIB, label="BRAM du FPGA (Kio)", minimum=1,
+                               info="Mémoire rapide intégrée au FPGA.")
+        rows0, verdict0 = compute(list(o_sources.value or []), budget.DEFAULT_DDR_BUDGET_MB, budget.DEFAULT_BRAM_KIB)
+        b_verdict = gr.Markdown(verdict0)
+        b_table = gr.Dataframe(rows0, headers=budget.TABLE_HEADERS, show_label=False, interactive=False, wrap=True)
+        ui_style.hint("**Pic** : mémoire des valeurs intermédiaires à la couche la plus lourde. **FP32** : nombres à "
+                      "virgule, **INT8** : petits entiers. Une tuile est un carré de l'image traité d'un seul coup.")
+    for trigger in (o_sources.change, b_ddr.change, b_bram.change):
+        trigger(compute, [o_sources, b_ddr, b_bram], [b_table, b_verdict], show_progress="hidden")
+
+
 def build_tab(store=None):
     """! @brief Crée l'onglet, dans le @c with gr.Tabs() de app.build().
 
@@ -752,6 +795,8 @@ def build_tab(store=None):
                         with gr.Row():
                             o_confirm = gr.Checkbox(label="Je confirme l'annulation")
                             o_cancel = gr.Button("Annuler", variant="stop")
+
+        build_budget_section(o_sources)
 
         # ------------------------------------------------ résultats de toutes les optimisations
         with ui_style.card("5. Comparer les variantes", "Toutes les optimisations terminées, y compris celles lancées en "

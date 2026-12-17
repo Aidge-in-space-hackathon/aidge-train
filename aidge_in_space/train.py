@@ -1,9 +1,10 @@
-"""! @brief CLI d'entraînement : python -m aidge_in_space.train (--config FICHIER.yaml | --job-id N).
+"""! @brief CLI de fine-tuning : python -m aidge_in_space.train (--config FICHIER.yaml | --job-id N).
 
-Mode @c --config : entraîne depuis un fichier YAML, sans base de données. Mode @c --job-id : exécute
+Mode @c --config : fine-tune depuis un fichier YAML (FinetuneConfig), sans base de données. Mode @c --job-id : exécute
 un job de la file (statut @c running, fixé par le worker) et écrit ses métriques dans la base ; le
 statut final du job n'est jamais écrit ici, c'est le worker qui le déduit du code de retour.
-Contrat : docs/conception_entrainement.md (§ 2.4).
+Contrat : docs/conception_entrainement.md (§ 2.4) et docs/conception_finetuning.md (§ 8). Un échec du
+contrôle de bout en bout du train binaire sort avec le code 1 (EXIT_FAILED).
 """
 import argparse
 import dataclasses
@@ -19,7 +20,7 @@ from pathlib import Path
 import yaml
 
 from .jobs import EXIT_CANCELLED, EXIT_CONFIG, EXIT_DONE, EXIT_FAILED, EXIT_STOPPED, JobStore
-from .training import ConfigError, TrainConfig
+from .training import ConfigError, FinetuneConfig
 
 ## Période minimale, en secondes, entre deux lectures du drapeau d'annulation dans la base.
 CANCEL_POLL_S = 5.0
@@ -157,7 +158,7 @@ class StopWatcher:
 def build_parser() -> argparse.ArgumentParser:
     """! @brief Analyseur d'arguments de la CLI."""
     p = argparse.ArgumentParser(prog="python -m aidge_in_space.train",
-                                description="Entraîne un modèle Ballé 2017 depuis un fichier YAML ou un job de la file.")
+                                description="Fine-tune un modèle bmshj2018 depuis un fichier YAML ou un job de la file.")
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--config", metavar="FICHIER", help="configuration YAML (sans base de données)")
     src.add_argument("--job-id", type=int, metavar="N", help="job de la base (statut running)")
@@ -168,10 +169,11 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _describe(cfg: TrainConfig, job_id=None) -> str:
-    """! @brief Première ligne du journal : job, nom, λ, N, mode et auteur."""
-    head = f"Job {job_id} · " if job_id is not None else "Entraînement · "
-    line = f"{head}« {cfg.name} » · λ={cfg.lmbda:g} · N={cfg.N} · {cfg.mode}"
+def _describe(cfg: FinetuneConfig, job_id=None) -> str:
+    """! @brief Première ligne du journal : job, nom, base, qualité, λ, N, M, mode et auteur."""
+    head = f"Job {job_id} · " if job_id is not None else "Fine-tuning · "
+    line = (f"{head}« {cfg.name} » · bmshj2018-{cfg.base} q{cfg.quality} · λ={cfg.effective_lmbda:g} · "
+            f"N={cfg.N}, M={cfg.M} · {cfg.mode}")
     return line + (f" · auteur : {cfg.author}" if cfg.author else "")
 
 
@@ -205,12 +207,23 @@ def stop_code(watcher) -> int:
     return EXIT_STOPPED
 
 
+def _yaml_has_key(path, key: str) -> bool:
+    """! @brief Vrai si le YAML (déjà validé par FinetuneConfig.from_yaml) contient la clé @p key à sa racine.
+
+    @param path  Fichier YAML.
+    @param key   Clé cherchée.
+    @return True si la clé est présente.
+    """
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    return isinstance(data, dict) and key in data
+
+
 def run(args) -> int:
     """! @brief Exécute l'entraînement demandé par les arguments.
 
     @param args  Arguments analysés par build_parser().
-    @return Code de retour (EXIT_DONE, EXIT_CONFIG, EXIT_CANCELLED ou EXIT_STOPPED ; les autres erreurs
-            sont traitées par main()).
+    @return Code de retour : EXIT_DONE, EXIT_CANCELLED ou EXIT_STOPPED. Les erreurs remontent en
+            exceptions, que main() traduit en EXIT_CONFIG ou EXIT_FAILED.
     @throws ConfigError si la configuration, le job ou les données sont invalides.
     """
     store = job = None
@@ -223,13 +236,13 @@ def run(args) -> int:
             raise ConfigError(f"job inconnu : {args.job_id}")
         if job.status != "running":
             raise ConfigError(f"le job {job.id} n'est pas en cours (statut {job.status})")
-        cfg = TrainConfig.from_dict(job.config)
+        cfg = FinetuneConfig.from_job(job.config)
     else:
-        cfg = TrainConfig.from_yaml(args.config)
+        cfg = FinetuneConfig.from_yaml(args.config)
         if not cfg.name:
             cfg = dataclasses.replace(cfg, name=Path(args.config).stem)
 
-    from .training.loop import checkpoint_path, git_commit, select_device, train
+    from .training.loop import checkpoint_augment, checkpoint_path, git_commit, select_device, train
 
     job_id = job.id if job else None
     if job:
@@ -237,6 +250,11 @@ def run(args) -> int:
         job_dir.mkdir(parents=True, exist_ok=True)
         cfg.to_yaml(job_dir / "config.yaml")
     ckpt_path = checkpoint_path(cfg, job_id, out)
+    if not job and not _yaml_has_key(args.config, "augment"):
+        kept = checkpoint_augment(ckpt_path)          # reprise : l'augmentation ne change pas en cours de run
+        if kept is not None and kept != cfg.augment:
+            cfg = dataclasses.replace(cfg, augment=kept)
+            _say("Reprise d'un YAML sans clé « augment » : augmentation du checkpoint conservée.")
     if job:
         store.set_ckpt_path(job_id, str(ckpt_path))
     _say(_describe(cfg, job_id))

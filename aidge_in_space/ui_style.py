@@ -28,7 +28,8 @@ THEME = gr.themes.Soft(primary_hue="indigo", neutral_hue="slate", font=FONT, fon
     button_primary_text_color="white",
 )
 
-## Feuille de style passée à launch(). Les couleurs viennent des variables du thème pour suivre le mode sombre.
+## Feuille de style passée à launch(). Les couleurs viennent des variables du thème pour suivre le mode sombre, sauf
+## celles de l'en-tête (.hero), sombre dans les deux modes.
 CSS = """
 .block.hero-block, .hero-block .html-container { padding: 0 !important; margin: 0 !important; }
 .hero {
@@ -80,7 +81,7 @@ CSS = """
 """
 
 ## Les étapes affichées dans l'en-tête : (nom de l'onglet, ce qu'on y fait).
-STEPS = (("1. Entraîner", "créer un modèle"), ("2. Suivre", "voir où il en est"),
+STEPS = (("1. Fine-tuner", "spécialiser un modèle"), ("2. Suivre", "voir où il en est"),
          ("3. Tester", "le juger sur une image"), ("4. Valider", "le mesurer face à JPEG"),
          ("5. Optimisation Aidge", "le préparer pour la carte"))
 
