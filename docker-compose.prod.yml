@@ -8,6 +8,7 @@
 # AIDGE_UI_BIND, AIDGE_UI_USERS et AIDGE_MAX_UPLOAD_MB : fichier .env du dossier de déploiement (jamais versionné).
 # Clés de l'assistant RAG (LITELLM_MASTER_KEY, NVIDIA_NIM_API_KEY, GROQ_API_KEY, VOYAGE_API_KEY) : secrets.env du
 # même dossier (jamais versionné). litellm/config.yaml y est copié par scripts/deploy.sh.
+# HF_TOKEN (jeu privé Viveris, facultatif) : secrets.env, jamais de valeur dans ce fichier.
 name: aidge-train-prod
 
 x-aidge: &aidge
@@ -37,6 +38,7 @@ services:
       AIDGE_UI_BIND: ${AIDGE_UI_BIND:-127.0.0.1}
       AIDGE_UI_USERS: ${AIDGE_UI_USERS:-}
       AIDGE_MAX_UPLOAD_MB: ${AIDGE_MAX_UPLOAD_MB:-500}
+      HF_TOKEN: ${HF_TOKEN:-}
       # Assistant RAG : actif seulement avec AIDGE_ASSISTANT_TRUSTED_AUTH=1 dans .env (l'interface est exposée,
       # Authelia la protège) et LITELLM_MASTER_KEY dans secrets.env
       LITELLM_BASE_URL: http://litellm:4000
@@ -66,6 +68,7 @@ services:
     command: ["python", "-m", "aidge_in_space.worker"]
     environment:
       AIDGE_RUNS_DIR: /runs
+      HF_TOKEN: ${HF_TOKEN:-}
     # Laisse le temps à un entraînement de sauvegarder (STOP_TIMEOUT_S = 60 s côté worker)
     stop_grace_period: 90s
 

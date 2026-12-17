@@ -31,6 +31,9 @@ class LatentCoding:
     qui est déjà gardé en cache par le codec : elles ne sont calculées qu'une fois par niveau.
     """
 
+    ## Octets du flux de encode() qui ne codent pas les latents (longueurs, délimiteurs).
+    framing_bytes = 0
+
     def onboard(self, model):
         """! @brief Module à exécuter à bord pour produire le flux (hors codage arithmétique).
 
@@ -111,6 +114,9 @@ class HyperpriorCoding(LatentCoding):
     longueur sur 4 octets, puis les latents y codés avec une loi gaussienne centrée dont l'échelle
     est prédite par h_s(z). Le modèle doit exposer @c h_a, @c h_s et @c entropy_bottleneck.
     """
+
+    ## La longueur de z, sur 4 octets.
+    framing_bytes = 4
 
     def onboard(self, model):
         """! @brief g_a, h_a et h_s s'exécutent à bord (h_s pour connaître les échelles de y).

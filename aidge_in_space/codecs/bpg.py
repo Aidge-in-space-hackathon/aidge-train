@@ -13,6 +13,7 @@ from PIL import Image
 
 from ..images import convert
 from .base import Codec, Level, Result
+from .entetes import bpg_payload
 
 ## Paramètres de quantification proposés (0 à 51), du plus bas au plus haut débit (QP élevé = peu de bits).
 BPG_QPS = [51, 47, 43, 39, 35, 32, 29, 26, 24, 22]
@@ -69,11 +70,13 @@ class Bpg(Codec):
             t_enc = self._call([shutil.which("bpgenc"), "-q", str(level.value), "-m", str(BPG_EFFORT),
                                 "-o", str(bpg), str(src)])
             t_dec = self._call([shutil.which("bpgdec"), "-o", str(out), str(bpg)])
-            bits = 8 * bpg.stat().st_size
+            data = bpg.read_bytes()
+            bits, payload = 8 * len(data), bpg_payload(data)
             with Image.open(out) as rec:
                 rec.load()
                 recon = convert(rec, mode)          # bpgdec rend du RGB : retour en L pour le mode gris
-        return Result(recon, bits, "réel", {"encodage": t_enc, "décodage": t_dec}, {})
+        return Result(recon, bits, "réel", {"encodage": t_enc, "décodage": t_dec}, {},
+                      None if payload is None else 8 * payload)
 
 
 def codecs():

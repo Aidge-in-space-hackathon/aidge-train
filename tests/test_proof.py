@@ -82,7 +82,9 @@ def test_proof_table_vs_j2k_and_base():
     row = t[t["courbe"] == "Fine-tuné"].iloc[0]
     assert row["BD-rate PSNR vs JPEG 2000"].startswith("-")
     assert row["BD-rate MS-SSIM vs modèle de base"].startswith("-")
-    assert row["bpp à 28 dB"] == 0.2 and row["taux à 28 dB"] == 120
+    # courbes sans la colonne hors en-tête (ancien CSV) : repli sur le fichier complet, signalé
+    assert row["bpp à 28 dB, fichier complet"] == 0.2 and row["taux à 28 dB"] == 120
+    assert row["bpp à 28 dB, hors en-tête"] == "absent" and row["débit utilisé"] == "fichier complet"
     jrow = t[t["courbe"] == "JPEG 2000"].iloc[0]
     assert jrow["BD-rate PSNR vs JPEG 2000"] == "-"
     brow = t[t["courbe"] == "Base"].iloc[0]
@@ -96,7 +98,7 @@ def test_proof_table_refusal_and_floor_not_reached():
     row = t[t["courbe"] == "Court"].iloc[0]
     assert row["BD-rate PSNR vs JPEG 2000"].startswith("refusé")
     assert row["BD-rate PSNR vs modèle de base"].startswith("refusé : référence absente")
-    assert row["bpp à 28 dB"] == "plancher non atteint"
+    assert row["bpp à 28 dB, fichier complet"] == "plancher non atteint"
     assert proof.proof_table(pd.DataFrame()).empty
 
 

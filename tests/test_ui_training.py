@@ -1001,7 +1001,9 @@ def test_catalogue_coherent():
     assert len(CATALOG) >= 4
     for key, e in CATALOG.items():
         assert key == e.key == ui.safe_name(key)
-        for item in e.files or (e,):    # archive unique, ou liste de fichiers (PCAM)
+        if e.repo_id:                   # dataset Hugging Face : épinglé par sa révision
+            assert re.fullmatch(r"[0-9a-f]{40}", e.revision)
+        for item in () if e.repo_id else e.files or (e,):    # archive unique, ou liste de fichiers (PCAM)
             assert item.url.startswith("https://")
             assert re.fullmatch(r"[0-9a-f]{64}", item.sha256)
         assert e.size_bytes > 0 and e.unpacked_mb > 0 and e.n_images > 0

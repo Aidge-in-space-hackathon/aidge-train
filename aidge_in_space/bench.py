@@ -25,6 +25,19 @@ from .metrics import bd_rate, ms_ssim, ms_ssim_db, psnr
 GROUP_COLS = ["campagne", "codec", "codec_label", "famille", "niveau", "niveau_label", "mode", "moteur", "débit"]
 ## Métriques tracées : colonne -> libellé d'axe.
 METRICS = {"psnr": "PSNR (dB)", "ms_ssim_db": "MS-SSIM (dB)", "ms_ssim": "MS-SSIM"}
+## Colonnes de débit : nom -> libellé. @c bpp est le fichier complet, l'autre ignore les en-têtes.
+RATE_LABELS = {"bpp": "fichier complet", "bpp_hors_entete": "hors en-tête"}
+
+
+def rate_column(points):
+    """! @brief Colonne de débit à comparer : hors en-tête si toutes les lignes l'ont, sinon fichier complet.
+
+    Le choix vaut pour l'ensemble : on ne compare jamais une courbe avec en-tête à une courbe sans.
+    @param points  Mesures ou points agrégés.
+    @return Clé de RATE_LABELS ; @c bpp pour un CSV antérieur à la colonne.
+    """
+    ok = "bpp_hors_entete" in points and points["bpp_hors_entete"].notna().all()
+    return "bpp_hors_entete" if ok else "bpp"
 
 
 def pick_levels(levels, n):
@@ -58,6 +71,7 @@ def evaluate(codec, img, level, mode, backend="torch", real_rate=True):
         "niveau": str(level.value), "niveau_label": level.label, "mode": mode,
         "moteur": use_backend or "-", "débit": res.rate_kind, "H": H, "W": W,
         "bits": res.bits, "bpp": res.bits / (H * W), "taux": img.size * 8 / res.bits,
+        "bpp_hors_entete": np.nan if res.payload_bits is None else res.payload_bits / (H * W),
         "psnr": psnr(img, res.recon), "ms_ssim": ms_ssim(img, res.recon),
         "t_encodage_ms": 1e3 * res.timings.get("encodage", np.nan),
         "t_analyse_ms": 1e3 * res.timings.get("analyse", np.nan),
@@ -98,8 +112,9 @@ def run_benchmark(codec_keys, image_paths, mode, points=6, backend="torch", real
     """
     name = campaign_name(name)
     codecs = [get(k) for k in codec_keys]
-    jobs = [(c, lvl) for c in codecs if mode in c.modes for lvl in pick_levels(c.levels(mode), points)]
     images = [(p, load_image(p, mode)) for p in image_paths]
+    pixels = max((img.shape[0] * img.shape[1] for _, img in images), default=0)
+    jobs = [(c, lvl) for c in codecs if mode in c.modes for lvl in pick_levels(c.levels_for(mode, pixels), points)]
     total = max(1, len(jobs) * len(images))
     rows, errors, done = [], [], 0
     meta = {"campagne": name, "date": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -152,10 +167,14 @@ def aggregate(df):
     """
     if df.empty:
         return df
+    if "bpp_hors_entete" not in df:                 # CSV antérieur à la colonne
+        df = df.assign(bpp_hors_entete=np.nan)
     agg = (df.groupby(GROUP_COLS, dropna=False)
              .agg(images=("image", "count"), bpp=("bpp", "mean"), psnr=("psnr", "mean"),
                   ms_ssim=("ms_ssim", "mean"), t_encodage_ms=("t_encodage_ms", "mean"),
-                  t_analyse_ms=("t_analyse_ms", "mean"), t_decodage_ms=("t_decodage_ms", "mean"))
+                  t_analyse_ms=("t_analyse_ms", "mean"), t_decodage_ms=("t_decodage_ms", "mean"),
+                  # une seule image sans la mesure : pas de moyenne partielle
+                  bpp_hors_entete=("bpp_hors_entete", lambda s: s.mean(skipna=False)))
              .reset_index())
     agg["ms_ssim_db"] = agg["ms_ssim"].map(ms_ssim_db)
     agg["taux"] = np.where(agg["mode"] == "gris", 8, 24) / agg["bpp"]
@@ -190,7 +209,7 @@ def rd_figure(agg, metric="psnr"):
         g = g.sort_values("bpp")
         learned = g["famille"].iloc[0] == "Appris"
         ax.plot(g["bpp"], g[metric], "o-" if learned else "s--", lw=2 if learned else 1.3, ms=5, label=courbe)
-    ax.set_xlabel("débit (bits par pixel)")
+    ax.set_xlabel("débit (bits par pixel, fichier complet)")
     ax.set_ylabel(METRICS.get(metric, metric))
     n_img = int(agg["images"].max())
     ax.set_title(f"Débit / distorsion, moyenne sur {n_img} image(s)")
@@ -227,6 +246,7 @@ def time_figure(agg):
 def bd_table(agg, reference, metric="psnr"):
     """! @brief BD-rate de chaque courbe par rapport à une courbe de référence.
 
+    Calculé sur le débit de rate_column() (hors en-tête quand il est connu), nommé dans le tableau.
     @param agg        Points agrégés (aggregate()).
     @param reference  Valeur de la colonne @c courbe qui sert de référence.
     @param metric     Qualité utilisée (@c psnr ou @c ms_ssim_db).
@@ -235,13 +255,16 @@ def bd_table(agg, reference, metric="psnr"):
     """
     if agg.empty or reference not in set(agg["courbe"]):
         return pd.DataFrame()
+    used = rate_column(agg)
+    agg = agg.assign(bpp=agg[used])
     ref = agg[agg["courbe"] == reference]
     rows = []
     for courbe, g in agg.groupby("courbe", sort=False):
         rows.append({"courbe": courbe, "points": len(g),
                      "bpp min": g["bpp"].min(), "bpp max": g["bpp"].max(),
                      f"BD-rate vs {reference} (%)": 0.0 if courbe == reference else
-                     bd_rate(ref["bpp"], ref[metric], g["bpp"], g[metric])})
+                     bd_rate(ref["bpp"], ref[metric], g["bpp"], g[metric]),
+                     "débit utilisé": RATE_LABELS[used]})
     return pd.DataFrame(rows)
 
 

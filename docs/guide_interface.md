@@ -64,6 +64,7 @@ Pas d'images sous la main ? Choisissez un jeu dans « Télécharger un jeu prêt
 | `imagewoof` | chiens de 10 races, 320 px sur le petit côté | 12 954 | 328 Mo | conditions d'ImageNet : recherche non commerciale |
 | `div2k-valid` | photos variées en haute définition, environ 2040 px | 100 | 449 Mo | recherche académique uniquement |
 | `change3-pcam` | images réelles de la caméra du rover Yutu (Chang'e 3), gris et couleur, 96 prises | 96 | 1,12 Go | **aucune licence explicite** : source CASDC, citation demandée (voir ci-dessous) |
+| `viveris` | jeu privé du challenge : tuiles couleur de 64 px, test officiel à part (**jeton requis**, voir ci-dessous) | 9 632 (+ 1 248 de test) | environ 15 min | réservée au challenge, ne pas redistribuer |
 
 Ce qu'il faut savoir :
 
@@ -79,6 +80,23 @@ Ce jeu contient des images réelles prises par la caméra panoramique du rover Y
 - **Licence : aucune licence explicite.** La source demande seulement une citation (CAS, CNSA et centre GRAS). Le dépôt ne contient aucune image : elles sont téléchargées à la demande. Confirmez l'usage avant toute publication des résultats.
 - **Niveaux** : les images couleur 8 bits (niveau 2C) sont utilisées telles quelles en couleur. Les images brutes en mosaïque de Bayer (niveaux 2B et 2A) ne servent qu'en gris : elles sont converties par superpixel 2×2, puis en luminance, à la moitié de leur définition (1176 × 864). Le nom de chaque image garde son niveau d'origine (`..._2C.png`, `..._2B.png`).
 - **Real Chang'e Lunar Landscape Dataset** : il a une licence CC BY 4.0 mais un accès réservé à la recherche académique. Il ne se télécharge pas depuis l'interface : il s'importe à la main par « Déposer vos propres images ».
+
+### Le jeu Viveris (jeton Hugging Face requis)
+
+Le jeu Viveris est privé : il faut un **jeton Hugging Face** en lecture, donné par l'équipe. Ne le collez jamais dans un message, un fichier partagé ou un dépôt. Ajoutez-le une fois, selon votre mode de lancement :
+
+- **Avec le lanceur Windows** (`lancer_plateforme.bat`) : dans PowerShell, tapez `setx HF_TOKEN "votre-jeton"` en remplaçant le texte par le vrai jeton. Fermez les fenêtres de la plateforme, redémarrez l'ordinateur, puis relancez le lanceur.
+- **Avec Docker** : dans le fichier `.env` à la racine du projet (copie de `.env.example`), écrivez `HF_TOKEN=votre-jeton`, puis relancez `docker compose up --build app worker`.
+
+Ensuite, dans l'onglet **1. Fine-tuner**, section **Ajouter des images**, choisissez **Challenge : jeu Viveris** dans « Télécharger un jeu prêt à l'emploi », puis cliquez sur **Télécharger**. Laissez la plateforme ouverte : la barre compte les images reçues, sur 10 880 au total. Comptez environ 15 minutes, c'est normal : il y a beaucoup de petits fichiers.
+
+Vous obtenez :
+
+- le jeu **viveris** dans le menu « Jeu d'images », avec les tuiles d'entraînement rangées par source ;
+- le **test officiel** à part, dans `data/viveris-test/`. Il apparaît dans l'onglet 4 (Valider) sous le nom `viveris-test`, et il ne sert jamais à entraîner ;
+- deux sources du train ne sont **pas** installées : elles sont identiques à des images du test. C'est voulu.
+
+Le téléchargement est tout ou rien : rien n'est installé à moitié. S'il s'interrompt, relancez, il reprend là où il s'était arrêté. Les messages d'erreur sont expliqués dans la [section 8](#8-quand-quelque-chose-ne-va-pas).
 
 ### Déposer vos propres images
 
@@ -127,6 +145,8 @@ Un dossier ou une image n'apparaît que dans un seul de ces ensembles.
 
 **Split automatique** (choix par défaut du menu) : au lancement, le jeu choisi dans « Jeu d'images » est découpé en 80 % train, 10 % val et 10 % test (au moins une entrée pour val et pour test, il faut donc au moins 3 images). Si le jeu est rangé en au moins 3 sous-dossiers, sans image à la racine, des sous-dossiers entiers sont répartis ; sinon ce sont les images. Le résultat est écrit dans `data/splits/auto-<jeu>-<mode>-<empreinte>.json` et n'est plus modifié : si vous ajoutez des images, un nouveau split est créé. Des images tirées d'un même site se ressemblent : pour la preuve de compression, préférez les splits lunaires, qui réservent un site entier au test.
 
+**Split viveris** (pour le jeu Viveris) : choisissez **viveris (gris ou couleur)** dans le menu Split, ou laissez **Automatique** avec le jeu `viveris` : le résultat est le même. Ce split découpe par **source** : toutes les tuiles d'une source vont du même côté, et la validation contient une tuile de chaque source de validation. Il fixe aussi la « Taille des morceaux » à 64 px, réglée automatiquement. Pour des tuiles de 64 px, toutes les tuiles restent en mémoire, même si le champ « Nombre de morceaux gardés en mémoire » indique 8 000. Le test officiel n'est pas dans le split : il est dans `data/viveris-test/`, comme les autres jeux de test.
+
 Deux splits lunaires, écrits à la main et versionnés dans `splits/`, réservent au moins un site au test. Ils demandent le jeu `change3-pcam` :
 
 - `lunaire-gris-v1` (gris) : station PCAM 0006 pour l'entraînement, 0007 pour la validation, 0008 pour le test (la station 0005, brute et sombre, est écartée pour l'instant) ;
@@ -139,6 +159,22 @@ Chaque split crée aussi un jeu de test pour les onglets 3 et 4, sous le nom « 
 - Le **premier** fine-tuning télécharge les 24 images Kodak, qui servent à mesurer la qualité du modèle. Il faut une connexion internet.
 - Un test rapide dure quelques minutes sur processeur. Un fine-tuning complet dure beaucoup plus, et un GPU est conseillé.
 - Sans connexion et sans Kodak déjà téléchargé, la mesure de qualité se fait sur des images de votre jeu, avec un avertissement. Les chiffres sont alors moins comparables.
+
+### Régler l'augmentation
+
+L'augmentation fabrique des variantes des images d'entraînement (images retournées, tournées, plus ou moins lumineuses) pour que le modèle généralise mieux. Elle ne touche **jamais** les images de validation ni de test, et rien n'est écrit sur le disque.
+
+Le réglage par défaut convient pour commencer : miroirs horizontal et vertical, quart de tour, chacun appliqué à la moitié des images. Pour le modifier, ouvrez l'accordéon **Augmentation des données** dans l'onglet 1 :
+
+- **Facteur d'augmentation** : le nombre de fois qu'une image est vue par époque, chaque fois avec une variante différente. La phrase à côté indique le nombre d'exemples par époque et d'époques. Le nombre de pas ne change pas : un facteur plus haut donne simplement moins d'époques pour le même nombre de pas.
+- **Case** : active ou non la technique.
+- **Probabilité** : la part des images qui la reçoivent.
+- **Intensité** : son ampleur, par exemple l'angle maximal d'une rotation libre. L'unité est écrite sous le curseur.
+- **Bruit gaussien** et **Flou gaussien** : désactivés. Ils rendent les images plus difficiles à compresser sans que le test le soit, ce qui fausse la mesure du débit. N'activez-les que pour une raison précise.
+- Il n'y a pas de case « recadrage aléatoire » : sur des tuiles de 64 px, elle ne changerait rien.
+- **Aperçu** : affiche 8 morceaux du jeu choisi, transformés comme à l'entraînement avec la graine du formulaire. Avant de lancer, c'est le moyen le plus sûr de vérifier que les variantes restent crédibles.
+
+Les réglages sont enregistrés avec le job. Un job lancé avant cette version garde le comportement d'avant (miroirs seulement). **Dupliquer la configuration** ne recopie pas l'augmentation : réglez-la à nouveau.
 
 ## 4. Suivre le fine-tuning (onglet 2. Suivre)
 
@@ -196,7 +232,7 @@ Sélectionnez d'abord le job dans le menu « Entraînement à examiner ».
 - **Télécharger en ONNX** : le bouton « Convertir en ONNX et télécharger », sous le `.pt`, convertit l'encodeur du job choisi (la partie embarquée, GDN gelées, celle qu'Aidge importe) et lance le téléchargement. La conversion n'a lieu qu'au clic et prend quelques secondes ; le fichier est ensuite réutilisé tant que le checkpoint ne change pas. Entrée `image` (1 x C x H x W, valeurs entre 0 et 1, H et W libres, multiples de 16), sortie `latent` (avant arrondi). Le décodeur et le modèle d'entropie n'y sont pas : gardez le `.pt` pour décompresser.
 - **Annuler** : ouvrez la section « Annuler cet entraînement », cochez « Je confirme l'annulation », puis cliquez sur **Annuler**. Un job en attente est annulé aussitôt. Un job en cours sauvegarde son avancement puis s'arrête dans les secondes qui suivent.
 - **Relancer** : disponible pour un job En échec, Annulé ou Interrompu. Le job repart dans la file et **reprend à son dernier point de sauvegarde**, sans refaire ce qui est déjà fait. Si le job échoue de nouveau, lisez le message d'erreur dans le résumé. Les anciens jobs (« historique (Ballé 2017) ») ne peuvent pas être relancés : le bouton est refusé avec un message.
-- **Dupliquer la configuration** : copie les réglages du job dans l'onglet 1. Fine-tuner (le nom reçoit « (copie) »), pour en lancer un nouveau en changeant une valeur. Si le jeu d'images ou le split d'origine n'existe plus, un avertissement vous demande d'en choisir un autre.
+- **Dupliquer la configuration** : copie les réglages du job dans l'onglet 1. Fine-tuner (le nom reçoit « (copie) »), pour en lancer un nouveau en changeant une valeur. L'augmentation n'est pas recopiée : réglez-la à nouveau. Si le jeu d'images ou le split d'origine n'existe plus, un avertissement vous demande d'en choisir un autre.
 
 ## 6. Tester et valider le modèle (onglets 3 et 4)
 
@@ -207,6 +243,13 @@ Sélectionnez d'abord le job dans le menu « Entraînement à examiner ».
 Les références disponibles sont JPEG, JPEG 2000, **BPG** et le modèle pré-entraîné de base. BPG n'est proposé que si l'exécutable `bpgenc` est installé (c'est le cas dans l'image Docker). Le codec BPG va de QP 51 à QP 22.
 
 **Preuve de compression.** Dans l'onglet 4, le bouton **Preuve de compression** lance une campagne prête à l'emploi : le test lunaire du split, plus Kodak, avec tous les codecs. Il produit les courbes débit-PSNR et débit-MS-SSIM, un tableau de BD-rate et un export CSV. Le tableau de la preuve donne, pour chaque courbe, le plus bas débit qui respecte le **plancher de qualité** (PSNR, réglable dans les options, **28 dB** par défaut sur le test lunaire) et le taux de compression à ce débit. La vue **débit minimal** complète, avec le PSNR de JPEG 2000 au même débit, arrive en vague 2. Le MS-SSIM et le BD-rate restent affichés partout. Le plancher est une décision de l'équipe : changez-le seulement en le notant dans le compte rendu.
+
+**Lire les deux débits.** Chaque mesure existe en deux versions. Le **fichier complet** est le poids réel du fichier produit, en-tête du format compris. Le **hors en-tête** ne compte que l'image. Sur une tuile de 64 px, l'en-tête JPEG (environ 600 octets) pèse plus que l'image elle-même : c'est pourquoi **le taux de compression, les gains et le BD-rate de la preuve se calculent hors en-tête**. Dans le tableau de la preuve, la colonne « débit utilisé » indique laquelle des deux versions a servi. Le hors en-tête retire aussi les 9 octets de notre flux : la comparaison reste équitable.
+
+- Un BD-rate négatif veut toujours dire moins de bits à qualité égale.
+- « (repli) » : un ancien fichier de mesures n'a pas la colonne hors en-tête. Le tableau compare alors les fichiers complets, et il le dit.
+- « refusé : MS-SSIM indisponible » : normal sur des tuiles de 64 px, car le MS-SSIM demande 176 px de côté. Le PSNR reste valable.
+- Le tableau de la preuve donne aussi le débit au plancher de qualité (28 dB de PSNR par défaut). Le jeu `viveris-test` est coché par défaut s'il est installé. Vous pouvez en cocher plusieurs, dans le menu « Jeux de la preuve » à côté du bouton.
 
 **Le coût sur la carte.** La section « Coût sur la carte » de l'onglet 4. Valider donne le calcul et la mémoire de l'encodeur, couche par couche. Elle vérifie aussi que PyTorch, ONNX Runtime et Aidge donnent les mêmes latents.
 
@@ -287,6 +330,11 @@ Sans compilateur sur la machine, le code est quand même produit, mais non véri
 | BPG n'apparaît pas dans les comparaisons | L'exécutable `bpgenc` n'est pas installé sur la machine. Avec Docker, l'image le contient. |
 | Une variante affiche SANS EFFET | C'est normal pour `int8` tant qu'Aidge ne sait pas quantifier la GDN : utilisez `mixte`. |
 | Une variante affiche ÉCHEC | Lisez la raison dans la colonne **verdict** ou au-dessus du tableau. Si le code généré diffère d'Aidge (« faux »), ne l'utilisez pas et transmettez le numéro du job à l'équipe. |
+| Le message « jeton Hugging Face manquant » s'affiche au téléchargement de Viveris | Le jeton n'est pas défini pour la plateforme. Suivez « Le jeu Viveris » dans la section 2, puis relancez la plateforme. |
+| Le message « Accès refusé au jeu Viveris » | Le jeton est invalide, ou son compte n'a pas le droit de lire le jeu. Demandez à l'équipe un jeton valide. |
+| « Échec du téléchargement du jeu Viveris » ou « Jeu Viveris incomplet » | Vérifiez la connexion et la place disque, puis relancez : le téléchargement reprend où il s'était arrêté. |
+| « existe déjà sans son jeu de test » | Un essai précédent a laissé le dossier `data/train/viveris`. Supprimez-le ou renommez-le, puis relancez le téléchargement. |
+| « limite les patchs à 64 px » ou « impose des morceaux de 64 px au plus » | Le split viveris n'accepte que des tuiles de 64 px. Réglez « Taille des morceaux » à 64, ou laissez le split Automatique avec le jeu `viveris`, qui le fait seul. |
 | Le bandeau de l'onglet 5 dit « Aidge n'est pas installé », ou **Analyser** le répète | L'environnement de l'interface n'a pas Aidge : installez `requirements.txt` (`scripts\setup_venv.ps1`) ou utilisez l'image Docker. Un job lancé échoue de même si le worker n'a pas Aidge : son résumé le dit, corrigez puis **Relancer**. |
 
 Si le problème persiste, notez le numéro du job et le message d'erreur et transmettez-les à l'équipe.
@@ -297,4 +345,4 @@ Si le problème persiste, notez le numéro du job et le message d'erreur et tran
 - **Un GPU est conseillé** pour les fine-tunings complets. Le PC de l'équipe a une carte NVIDIA, mais l'installation par défaut utilise le processeur seul ; voir le [README](../README.md) pour installer la version GPU de PyTorch.
 - **Où sont les fichiers ?** Les modèles fine-tunés sont dans `outputs/checkpoints/`, sous un nom du type `bmshj2018-factorized_c1_N128_M192_q1_lambda0.0018_ft12.pt` (le numéro est celui du job). Les fichiers ONNX sont dans `outputs/checkpoints/onnx/`. Les journaux et la file d'attente sont dans `outputs/runs/`. Les variantes Aidge et leur code sont dans `outputs/optim/`. Ces dossiers ne sont pas versionnés.
 - **Ne supprimez pas** `outputs/runs/runs.sqlite` : c'est la mémoire de la file d'attente.
-- Les jeux d'images sont dans `data/train/`, un sous-dossier par jeu. Les splits versionnés sont dans `splits/` à la racine du dépôt, les splits automatiques dans `data/splits/`.
+- Les jeux d'images sont dans `data/train/`, un sous-dossier par jeu. Le test officiel Viveris est dans `data/viveris-test/`. Les splits versionnés sont dans `splits/` à la racine du dépôt, les splits automatiques dans `data/splits/`.

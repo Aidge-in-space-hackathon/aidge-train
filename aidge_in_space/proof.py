@@ -4,8 +4,11 @@ Tout est en fonctions pures (sans Gradio) : choix des jeux et des codecs, campag
 tableau qui donne, pour chaque courbe, le taux de compression, le débit au plancher de qualité et le
 BD-rate contre JPEG 2000 et contre le modèle pré-entraîné de même famille, en PSNR et en MS-SSIM.
 Quand un BD-rate n'est pas calculable, la raison remplace le chiffre.
+Les comparaisons portent sur le débit hors en-tête (bench.rate_column()) ; les CSV sans cette mesure
+retombent sur le fichier complet, et le tableau le dit.
 """
 import math
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -20,6 +23,10 @@ QUALITY_FLOOR_DB = 28.0
 MOON_PREFIX = "lunaire"
 ## Nombre maximal d'images par jeu (la campagne tourne de façon synchrone dans l'app).
 PROOF_MAX_IMAGES = 8
+## Jeu de test par défaut de la preuve, quand il est installé (tuiles 64x64 nommées @c <source>_NNN.png).
+VIVERIS_TEST = "viveris-test"
+## Images mesurées sur VIVERIS_TEST : une par source du jeu officiel.
+VIVERIS_IMAGES = 52
 ## Niveaux par codec (au moins 4 sont nécessaires au BD-rate).
 PROOF_POINTS = 8
 ## Codec de référence classique du BD-rate.
@@ -47,21 +54,45 @@ def split_modes():
 
 
 def pick_datasets(available, mode=None, modes=None):
-    """! @brief Jeux de la preuve : un seul jeu de test lunaire du mode demandé, puis Kodak, rien d'autre.
+    """! @brief Jeux cochés par défaut : VIVERIS_TEST seul s'il est installé ; sinon un jeu de test lunaire
+    du mode demandé puis Kodak, rien d'autre.
 
     @param available  Noms des jeux disponibles (clés de images.datasets()).
     @param mode       @c "gris" ou @c "rgb" ; None ne filtre pas sur le mode.
     @param modes      Mode de chaque ensemble de test de split (split_modes() si None) ; un jeu absent
                       de ce dictionnaire (jeu lunaire hors split) est accepté quel que soit le mode.
-    @return Liste de 0 à 2 noms : le jeu lunaire (le dernier par ordre alphabétique, donc la version la
-            plus récente) puis Kodak.
+    @return Liste de 0 à 2 noms : VIVERIS_TEST, ou le jeu lunaire (le dernier par ordre alphabétique, donc
+            la version la plus récente) puis Kodak. Un split de mode @c "tous" convient aux deux modes.
     """
+    if VIVERIS_TEST in available:
+        return [VIVERIS_TEST]
     modes = split_modes() if modes is None else modes
-    moon = sorted(n for n in available if n.startswith(MOON_PREFIX) and (mode is None or modes.get(n, mode) == mode))
+    moon = sorted(n for n in available
+                  if n.startswith(MOON_PREFIX) and (mode is None or modes.get(n, mode) in (mode, "tous")))
     names = moon[-1:]
     if "kodak" in available:
         names.append("kodak")
     return names
+
+
+def proof_images(name, paths, max_images=PROOF_MAX_IMAGES):
+    """! @brief Images d'un jeu mesurées par la preuve.
+
+    VIVERIS_TEST est trié par source : ses premières images viendraient toutes de la même. On prend la
+    première tuile de chaque source, puis au plus VIVERIS_IMAGES sources réparties régulièrement.
+    @param name        Nom du jeu.
+    @param paths       Chemins du jeu.
+    @param max_images  Images au plus pour les autres jeux (les premières).
+    @return Liste de chemins.
+    """
+    if name != VIVERIS_TEST:
+        return list(paths[:max_images])
+    first = {}
+    for p in sorted(paths, key=lambda p: Path(p).name):
+        first.setdefault(Path(p).stem.rsplit("_", 1)[0], p)
+    picked = list(first.values())
+    n = min(VIVERIS_IMAGES, len(picked))
+    return [picked[i * len(picked) // n] for i in range(n)]
 
 
 def proof_codec_keys(mode, codecs=None):
@@ -115,9 +146,12 @@ def bd_or_reason(ref, test, metric):
     """
     if ref is None or len(ref) == 0:
         return None, "référence absente"
+    if metric.startswith("ms_ssim") and (ref[metric].isna().all() or test[metric].isna().all()):
+        return None, f"MS-SSIM indisponible (images de moins de {MS_SSIM_MIN_SIDE} px de côté)"
     finite = {}
     for name, g in (("référence", ref), ("courbe", test)):
-        g = g[np.isfinite(g[metric])].sort_values("bpp")
+        # deux niveaux au même résultat (plancher d'un format sur une tuile) ne font qu'un point
+        g = g[np.isfinite(g[metric]) & (g["bpp"] > 0)].drop_duplicates(["bpp", metric]).sort_values("bpp")
         finite[name] = g
         if len(g) < 4:
             return None, f"{len(g)} points sur 4 ({name})"
@@ -151,20 +185,27 @@ def proof_table(agg, floor=QUALITY_FLOOR_DB):
 
     @param agg    Points agrégés (bench.aggregate()), une ou plusieurs campagnes.
     @param floor  Plancher de qualité (PSNR, dB).
-    @return DataFrame : jeu, courbe, taux de compression au plancher, bpp au plancher, puis BD-rate
-            (PSNR et MS-SSIM) contre JPEG 2000 et contre le modèle de base ; vide si @p agg est vide.
+    @return DataFrame : jeu, courbe, bpp au plancher (hors en-tête et fichier complet), taux de compression,
+            débit utilisé, puis BD-rate (PSNR et MS-SSIM) contre JPEG 2000 et contre le modèle de base, taux
+            et BD-rate calculés sur le débit nommé (bench.rate_column()) ; vide si @p agg est vide.
     """
     if agg is None or agg.empty:
         return pd.DataFrame()
     rows = []
     for campagne, camp in agg.groupby("campagne", sort=False):
-        by_codec = {k: g for k, g in camp.groupby("codec", sort=False)}
+        used = bench.rate_column(camp)
+        by_codec = {k: g.assign(bpp=g[used], bpp_fichier=g["bpp"]) for k, g in camp.groupby("codec", sort=False)}
         for codec, g in by_codec.items():
             fb = floor_bpp(g, floor)
             mode = g["mode"].iloc[0]
+            full = floor_bpp(g.assign(bpp=g["bpp_fichier"]), floor)
+            missed = "plancher non atteint"
+            payload = "absent" if used == "bpp" else (fb if not math.isnan(fb) else missed)
             row = {"jeu": campagne, "courbe": g["codec_label"].iloc[0],
-                   f"bpp à {floor:g} dB": fb if not math.isnan(fb) else "plancher non atteint",
-                   f"taux à {floor:g} dB": compression_ratio(mode, fb) if not math.isnan(fb) else "-"}
+                   f"bpp à {floor:g} dB, hors en-tête": payload,
+                   f"bpp à {floor:g} dB, fichier complet": full if not math.isnan(full) else missed,
+                   f"taux à {floor:g} dB": compression_ratio(mode, fb) if not math.isnan(fb) else "-",
+                   "débit utilisé": bench.RATE_LABELS[used]}
             base = base_model_key(codec)
             for ref_key, ref_name in ((CLASSIC_REFERENCE, "JPEG 2000"), (base, "modèle de base")):
                 for metric, q in QUALITIES.items():
@@ -186,7 +227,9 @@ GAIN_REFERENCES = {CLASSIC_REFERENCE: "JPEG 2000", "bpg": "BPG"}
 ## Aide affichée sous le tableau « débit minimal ».
 MINIMAL_HELP = (
     "**Débit minimal** : parmi les niveaux réellement mesurés, le plus bas débit (bpp) dont la qualité atteint "
-    "le plancher. « jamais atteint » : aucun niveau ne passe. **Taux** : 8 (gris) ou 24 (RGB) bits bruts par "
+    "le plancher. Les débits, taux et gains sont **hors en-tête** (colonne « débit utilisé ») : sur une petite "
+    "image, l'en-tête du fichier pèse plus que les données. « fichier complet (repli) » : la campagne n'a pas "
+    "cette mesure. « fichier complet (bpp) » donne le poids réel du même niveau. « jamais atteint » : aucun niveau ne passe. **Taux** : 8 (gris) ou 24 (RGB) bits bruts par "
     "pixel divisés par le débit. **MS-SSIM** se règle en décibels, -10 log10(1 - MS-SSIM) : 15 dB équivaut à "
     "MS-SSIM = 0,968 ; les CSV stockent la valeur linéaire entre 0 et 1. Les colonnes JPEG 2000 et BPG se "
     "lisent sur la courbe de ce codec, interpolée en log du débit, **sans extrapolation** : « hors plage » "
@@ -288,14 +331,19 @@ def minimal_rate_table(agg, metric="psnr", floor=None):
                                 f"{MS_SSIM_MIN_SIDE} pixels de côté).")
     rows, verdicts = [], []
     for campagne, camp in agg.groupby("campagne", sort=False):
-        by_codec = {k: g for k, g in camp.groupby("codec", sort=False)}
+        used = bench.rate_column(camp)
+        used_label = bench.RATE_LABELS[used] + (" (repli)" if used == "bpp" else "")
+        by_codec = {k: g.assign(bpp=g[used], bpp_fichier=g["bpp"]) for k, g in camp.groupby("codec", sort=False)}
         recs = []
         for codec, g in by_codec.items():
             rate, qual = min_rate_at_floor(g, metric, floor)
             mode = g["mode"].iloc[0]
             rec = {"codec": codec, "label": g["codec_label"].iloc[0], "rate": rate, "mode": mode, "gains": {}}
+            full = g.loc[g["bpp"] == rate, "bpp_fichier"].min() if rate == rate else None
             row = {"jeu": campagne, "série": rec["label"],
                    "débit minimal (bpp)": round(rate, 4) if rate == rate else "jamais atteint",
+                   "débit utilisé": used_label,
+                   "fichier complet (bpp)": round(full, 4) if rate == rate else "-",
                    "taux": round(compression_ratio(mode, rate), 1) if rate == rate else "-",
                    f"{name} atteint ({unit})": round(qual, 2) if qual == qual else "-"}
             for ref_key, ref_name in GAIN_REFERENCES.items():
@@ -319,7 +367,7 @@ def minimal_rate_table(agg, metric="psnr", floor=None):
         if recs and recs[0][0]["rate"] == recs[0][0]["rate"]:
             win = recs[0][0]
             recs[0][1]["série"] = "★ " + win["label"]
-            verdicts.append(_verdict(campagne, win, name, floor, unit))
+            verdicts.append(_verdict(campagne, win, name, floor, unit) + f" Débit {used_label}.")
         else:
             verdicts.append(f"**{campagne}** : aucune série n'atteint {floor:g} {unit} de {name}.")
         rows += [r for _, r in recs]
@@ -346,7 +394,7 @@ def estimate(datasets_map, dataset_names, codec_keys, points=PROOF_POINTS, max_i
     @param max_images     Images par jeu au plus.
     @return Couple (nombre d'images, nombre de codages = images x codecs x niveaux).
     """
-    images = sum(min(len(datasets_map.get(n) or []), max_images) for n in dataset_names)
+    images = sum(len(proof_images(n, datasets_map.get(n) or [], max_images)) for n in dataset_names)
     return images, images * len(codec_keys) * points
 
 
@@ -376,7 +424,8 @@ def run_proof(datasets_map, dataset_names, mode, codec_keys, floor=QUALITY_FLOOR
         def sub(frac, text, i=i):
             if progress:
                 progress((i + frac) / len(names), text)
-        df, path, errs = bench.run_benchmark(codec_keys, datasets_map[ds][:max_images], mode, points, backend,
+        df, path, errs = bench.run_benchmark(codec_keys, proof_images(ds, datasets_map[ds], max_images), mode,
+                                             points, backend,
                                              True, f"preuve_{ds}_{mode}", progress=sub)
         errors += [f"{ds} : {e}" for e in errs]
         if path is not None:

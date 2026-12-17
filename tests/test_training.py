@@ -431,6 +431,7 @@ def test_banque_de_patchs_choix_des_images_depend_de_la_graine(tmp_path, monkeyp
         return original(p, *a, **k)
 
     monkeypatch.setattr(loop.Image, "open", espion)
+    monkeypatch.setattr(loop, "all_tiles", lambda paths, crop: False)    # pas de lecture d'en-têtes à compter
     for s in (1, 1, 2):
         courant["seed"] = s
         loop.build_patch_bank(files, 10, 32, 1, CPU, seed=s)
