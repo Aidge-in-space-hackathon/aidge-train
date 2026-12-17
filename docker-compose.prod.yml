@@ -38,6 +38,10 @@ services:
       AIDGE_UI_BIND: ${AIDGE_UI_BIND:-127.0.0.1}
       AIDGE_UI_USERS: ${AIDGE_UI_USERS:-}
       AIDGE_MAX_UPLOAD_MB: ${AIDGE_MAX_UPLOAD_MB:-500}
+      # Serveur MCP : actif par défaut, AIDGE_UI_MCP=0 dans .env pour le désactiver. AIDGE_UI_MCP_TRUSTED_AUTH=1 (défaut)
+      # le sert derrière Authelia, sans authentification propre ; une autre valeur le refuse, l'interface étant exposée
+      AIDGE_UI_MCP: ${AIDGE_UI_MCP:-1}
+      AIDGE_UI_MCP_TRUSTED_AUTH: ${AIDGE_UI_MCP_TRUSTED_AUTH:-1}
       HF_TOKEN: ${HF_TOKEN:-}
       # Assistant RAG : actif seulement avec AIDGE_ASSISTANT_TRUSTED_AUTH=1 dans .env (l'interface est exposée,
       # Authelia la protège) et LITELLM_MASTER_KEY dans secrets.env

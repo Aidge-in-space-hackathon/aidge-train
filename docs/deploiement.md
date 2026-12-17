@@ -26,6 +26,8 @@ AIDGE_MAX_UPLOAD_MB=500
 
 Le pare-feu Proxmox de la VM n'accepte le port 7860 que depuis l'adresse de Caddy.
 
+Le serveur MCP de l'interface est actif par défaut, sur les deux variables suivantes, à régler dans le même `.env` si besoin : `AIDGE_UI_MCP=1` le lance, et `AIDGE_UI_MCP_TRUSTED_AUTH=1` le laisse servir sur une interface joignable du réseau. Le MCP n'a pas d'authentification propre : il peut lancer des entraînements et des optimisations. Pour le couper, mettre `AIDGE_UI_MCP=0` ; pour le refuser sur l'interface exposée seulement, mettre `AIDGE_UI_MCP_TRUSTED_AUTH=0`. Ces variables ne coupent que `/gradio_api/mcp/` : seule une authentification devant l'interface empêche un inconnu de lancer des jobs. Un redémarrage de l'interface est nécessaire après un changement.
+
 Les clés de l'assistant RAG vont dans `/opt/aidge-train/secrets.env`, lui aussi créé à la main et lisible seulement par `aidge-runner` (`chmod 600`). `scripts/deploy.sh` le passe à `docker compose` s'il existe ; sans lui, la plateforme démarre et la bulle s'affiche désactivée.
 
 ```bash

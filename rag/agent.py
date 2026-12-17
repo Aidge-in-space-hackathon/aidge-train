@@ -30,8 +30,8 @@ figure telle quelle dans un passage, et signale sinon que tu ne l'as pas trouvé
 
 ## Consigne ajoutée avant le dernier appel, fait sans outils : sinon certains modèles écrivent encore un appel
 ## d'outil sous forme de texte (<tool_call>...), qui s'afficherait tel quel.
-FINAL_TURN = ("Limite de recherches atteinte : réponds maintenant à la question à partir des passages déjà "
-              "obtenus, sans appeler d'outil. S'ils ne suffisent pas, dis-le.")
+FINAL_TURN = ("Limite d'appels d'outils atteinte : réponds maintenant à la question à partir des passages et "
+              "résultats déjà obtenus, sans appeler d'outil. S'ils ne suffisent pas, dis-le.")
 ## Débuts d'un appel d'outil écrit en texte (format XML de Qwen, Nemotron...) au lieu d'un appel structuré.
 TEXT_CALL_MARKS = ("<tool_call>", "<function=")
 ## Message quand le modèle termine sans aucun texte (constaté une fois juste après un quota Groq atteint).
@@ -97,15 +97,17 @@ class Agent:
     @param model           Modèle ; None : celui de la configuration.
     @param registry        Registre d'outils ; None : rag.tools.REGISTRY.
     @param max_iterations  Appels au LLM au plus ; None : config.MAX_TOOL_ITERATIONS.
+    @param instructions    Consignes ajoutées à SYSTEM_PROMPT (outils supplémentaires du registre).
     """
 
-    def __init__(self, client=None, model=None, registry=None, max_iterations=None):
+    def __init__(self, client=None, model=None, registry=None, max_iterations=None, instructions=""):
         """! @brief Crée l'agent.
 
         @param client          Client OpenAI.
         @param model           Modèle.
         @param registry        Registre d'outils.
         @param max_iterations  Appels au LLM au plus.
+        @param instructions    Consignes ajoutées à SYSTEM_PROMPT.
         """
         if client is None:
             client, default_model = make_client()
@@ -118,6 +120,8 @@ class Agent:
         self.registry = registry or REGISTRY
         ## Appels au LLM au plus.
         self.max_iterations = max_iterations or config.MAX_TOOL_ITERATIONS
+        ## Message système : consignes communes, puis celles des outils supplémentaires.
+        self.system_prompt = SYSTEM_PROMPT + instructions
 
     def _stream_turn(self, messages, with_tools):
         """! @brief Un appel au LLM en streaming : produit les morceaux de texte, rend le tour complet.
@@ -162,7 +166,7 @@ class Agent:
         @param history   Échanges précédents : liste de {"role": "user"|"assistant", "content": str}.
         @return Générateur d'Event ; le dernier est "sources" (éventuellement vide), ou "error".
         """
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        messages = [{"role": "system", "content": self.system_prompt}]
         messages += [{"role": m["role"], "content": str(m["content"])} for m in history or []
                      if m.get("role") in ("user", "assistant") and m.get("content")]
         messages.append({"role": "user", "content": question})
