@@ -7,6 +7,7 @@ illisible est ignoré, jamais une exception.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -93,6 +94,31 @@ def source_label(kind: str, job, base: str, in_ch: int, N: int, lmbda) -> str:
     return f"{head} · {name} {color} N{N} · λ {format_lmbda(lmbda)}"
 
 
+## Numéro de job dans le nom d'un fine-tuné (@c _ft74) ou d'un élagué (@c _pr74-N128).
+_JOB_IN_NAME = re.compile(r"_(?:ft|pr)(\d+)")
+
+
+def _label_job(kind: str, job, meta: dict, path: Path):
+    """! @brief Numéro de job affiché dans le libellé : celui du job pour un fine-tuné, celui du parent pour un élagué.
+
+    Un élagué n'a pas de job propre (@c run.job_id est None) : on reprend celui de son parent, lu dans la clé
+    @c parent ou @c pruned.from (nom @c _ft74), à défaut dans le nom de son propre fichier (@c _pr74-N128).
+    @param kind  Type du modèle.
+    @param job   @c run.job_id du checkpoint.
+    @param meta  Métadonnées de _read_meta().
+    @param path  Fichier du checkpoint.
+    @return Numéro de job ou None.
+    """
+    if kind != KIND_PRUNED or job is not None:
+        return job
+    refs = [str((meta.get("parent") or {}).get("ref") or ""), str((meta.get("pruned") or {}).get("from") or ""), path.name]
+    for ref in refs:
+        found = _JOB_IN_NAME.search(Path(ref).name)
+        if found:
+            return int(found.group(1))
+    return None
+
+
 def _group_of(kind: str, run: str, base: str, in_ch: int, N: int) -> str:
     """! @brief Série d'un modèle (nom du run, base, canaux, N de départ).
 
@@ -174,7 +200,7 @@ def _source_of(path: Path):
         kind = KIND_PRUNED if pruned is not None else KIND_FINETUNE
         lm = float(cfg["lmbda"])
         name = str(run.get("name") or "")
-        return Source(path.name, path, source_label(kind, job, base, in_ch, N, lm), _group_of(kind, name, base, in_ch, N),
+        return Source(path.name, path, source_label(kind, _label_job(kind, job, meta, path), base, in_ch, N, lm), _group_of(kind, name, base, in_ch, N),
                       base, in_ch, N, M, int(cfg.get("quality", 0)), lm, meta["parent"], pruned, kind, job, name,
                       meta["step"])
     except Exception:

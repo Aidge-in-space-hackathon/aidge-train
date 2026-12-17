@@ -113,10 +113,10 @@ class PtqConfig:
 
     ## Bits des convolutions : 8 seulement, Aidge 0.10.1 n'a pas de noyau CPU Pad en int16.
     bits: int = 8
-    ## Écrêtage de la calibration, parmi CLIPPINGS.
-    clipping: str = "MAX"
-    ## Quantification des poids par canal.
-    per_channel: bool = False
+    ## Écrêtage de la calibration, parmi CLIPPINGS : MSE par défaut (spike de la vague 0 : -0,006 dB, contre -0,5 dB en MAX).
+    clipping: str = "MSE"
+    ## Quantification des poids par canal, par défaut (une échelle par filtre : -0,006 dB, contre -0,5 dB par tenseur).
+    per_channel: bool = True
     ## Nombre de tuiles de calibration.
     n_calibration: int = 32
     ## Jeu de calibration : sous-dossier de data/train.

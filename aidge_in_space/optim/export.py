@@ -155,21 +155,23 @@ def run_binary(binary, tile_array, shape):
     return np.fromfile(run_dir / "out.bin", dtype=np.float32).reshape(shape)
 
 
-def verify(binary, tiles, aidge_fn, pytorch_fn):
+def verify(binary, tiles, aidge_fn, pytorch_fn, medians=None):
     """! @brief Compare le binaire au graphe Aidge de la même recette et, pour information, à PyTorch.
 
     @param binary      Binaire de compile_export().
     @param tiles       Tuiles de contrôle, n x C x H x W.
     @param aidge_fn    Fonction tuile vers latents, par le graphe Aidge.
     @param pytorch_fn  Fonction tuile vers latents, par PyTorch.
+    @param medians     Médianes par canal du modèle d'entropie : les symboles comptés sont round(y - médiane), comme pour le
+                       codeur arithmétique (evaluate.fidelity) ; None : round(y) seul.
     @return Dictionnaire @c symbols_identical_pct (face à Aidge), @c symbols_identical_vs_pytorch_pct et @c ok (seuil).
     """
     vs_aidge, vs_torch = [], []
     for t in tiles:
         ref = aidge_fn(t[None])
         out = run_binary(binary, t[None], ref.shape)
-        vs_aidge.append(symbols_identical_pct(ref, out))
-        vs_torch.append(symbols_identical_pct(pytorch_fn(t[None]), out))
+        vs_aidge.append(symbols_identical_pct(ref, out, medians))
+        vs_torch.append(symbols_identical_pct(pytorch_fn(t[None]), out, medians))
     worst = min(vs_aidge)
     return {"symbols_identical_pct": round(worst, 3), "symbols_identical_vs_pytorch_pct": round(float(np.mean(vs_torch)), 3),
             "ok": worst >= EXPORT_MIN_IDENTICAL_PCT}

@@ -226,7 +226,7 @@ def _skip(progress, cfg):
     progress.step += 2 + (3 if cfg.export.generate else 0)
 
 
-def _run_export(cfg, variant, folder, build_graph, runner, reference, control, compiler, progress):
+def _run_export(cfg, variant, folder, build_graph, runner, reference, control, compiler, progress, medians=None):
     """! @brief Export C++ d'une recette : génération, compilation, vérification, zip.
 
     @param cfg          OptimConfig.
@@ -238,6 +238,7 @@ def _run_export(cfg, variant, folder, build_graph, runner, reference, control, c
     @param control      Tuiles de contrôle.
     @param compiler     Chemin de g++, ou None.
     @param progress     _Progress.
+    @param medians      Médianes par canal du modèle d'entropie (symboles = round(y - médiane)), ou None.
     @return Chemin du binaire si l'export est vérifié, sinon None.
     """
     progress.stage("export C++")
@@ -263,7 +264,7 @@ def _run_export(cfg, variant, folder, build_graph, runner, reference, control, c
             result["status"], result["message"] = "echec_compilation", error
     progress.stage("vérification")
     if binary is not None:
-        check = export.verify(binary, control, runner, reference)
+        check = export.verify(binary, control, runner, reference, medians)
         result.update({"verified_against": "aidge", "symbols_identical_pct": check["symbols_identical_pct"],
                        "symbols_identical_vs_pytorch_pct": check["symbols_identical_vs_pytorch_pct"]})
         result.update(export.binary_sizes(binary))
@@ -391,7 +392,8 @@ def _run_recipe(cfg, recipe, data, calibration, control, reference, folder, repo
     if cfg.export.generate:
         sub = Path(folder) / recipe
         sub.mkdir(parents=True, exist_ok=True)
-        binary = _run_export(cfg, variant, sub, build, run, reference, control, export.find_compiler(), progress)
+        binary = _run_export(cfg, variant, sub, build, run, reference, control, export.find_compiler(), progress,
+                             data["medians"])
         if recipe == "mixte":
             variant["_name"] = cfg.name
             _run_locod(variant, sub, build, control, binary, sub / "export", progress)

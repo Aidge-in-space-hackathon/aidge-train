@@ -72,3 +72,15 @@ def test_lineage_full_and_missing_parent(tmp_path):
     chain = sources.lineage(tmp_path / "peu_importe.pt")
     assert [n["kind"] for n in chain] == ["checkpoint", "pruned"] and chain[0]["absent"] is True
     assert sources.lineage(tmp_path / "rien.pt", tmp_path) == [{"kind": "checkpoint", "ref": "rien.pt", "absent": True}]
+
+
+def test_pruned_label_uses_parent_job(tmp_path):
+    """! @brief Un élagué sans job propre prend le numéro de job de son parent : « pr74 · ... N64 », jamais « pr · »."""
+    parent = "bmshj2018-factorized_c3_N128_M192_q1_lambda0.0067_ft74.pt"
+    _ck(tmp_path, parent, job=74)
+    _ck(tmp_path, "bmshj2018-factorized_c3_N64_M192_q1_lambda0.0067_pr74-N128.pt", job=None, roundtrip=False, N=64,
+        pruned={"N": 64, "M": 192, "kept": 0.5, "from": parent},
+        parent={"kind": "checkpoint", "ref": parent, "quality": 1})
+    out = {s.kind: s for s in sources.list_sources(tmp_path)}
+    assert out["pruned"].label.startswith("pr74 · ") and "N64" in out["pruned"].label
+    assert "pr · " not in out["pruned"].label

@@ -615,10 +615,10 @@ def test_l_onglet_5_suit_un_parcours_en_etapes(tmp_path, monkeypatch):
     tab = next(b for b in demo.blocks.values() if isinstance(b, gr.Tab))
     blocks = list(_blocks(tab))
     titles = [b.value.split("\n")[0][4:] for b in blocks if isinstance(b, gr.Markdown) and (b.value or "").startswith("### ")]
-    assert titles == ["1. Modèle à optimiser", "2. Recette", "3. Analyser ou lancer", "Analyse",
-                      "4. Suivre les optimisations", "Budget mémoire", "5. Comparer les variantes", "Télécharger le code"]
+    assert titles == ["1. Modèle", "2. Action sur la branche", "Arbre des branches", "Carte de la branche",
+                      "Analyse et budget mémoire", "3. Suivre les optimisations", "4. Comparer les variantes", "Télécharger le code"]
     recipes = next(b for b in blocks if isinstance(b, gr.CheckboxGroup) and b.label == "Recettes")
-    assert recipes.value == ["mixte"] and {v for _, v in recipes.choices} <= set(config_recipes())   # l interface proposera mixte4 en vague 2
+    assert recipes.value == ["mixte"] and {v for _, v in recipes.choices} == set(config_recipes())
     assert all(not b.open for b in blocks if isinstance(b, gr.Accordion))       # options et aide repliées
     assert sum(isinstance(b, gr.File) for b in blocks) == 1                     # une seule zone de téléchargement
     texts = " ".join(b.value or "" for b in blocks if isinstance(b, gr.Markdown))
@@ -627,7 +627,7 @@ def test_l_onglet_5_suit_un_parcours_en_etapes(tmp_path, monkeypatch):
 
 def config_recipes():
     """Recettes du contrat."""
-    from aidge_in_space.optim.config import ACCEPTED_RECIPES as RECIPES
+    from aidge_in_space.optim.config import RECIPES
     return RECIPES
 
 
@@ -656,7 +656,7 @@ def test_tableau_synthetique_lisible():
 
 def test_etats_vides_et_phrases_d_aide():
     import pandas as pd
-    assert "vague 2" in ui_optim.sources_hint([]) and "4" in ui_optim.sources_hint([("a", "a.pt")])
+    assert "Fine-tunez" in ui_optim.sources_hint([]) and "4" in ui_optim.sources_hint([("a", "a.pt")])
     assert "data/train" in ui_optim.calibration_hint([])
     assert "Aucun résultat" in ui_optim.results_hint([]) and "3. Tester" in ui_optim.results_hint([fake_report()])
     bd_empty = pd.DataFrame(columns=ui_optim.BD_COLUMNS)
@@ -704,7 +704,7 @@ def test_recettes_expliquees_et_retour_apres_lancer(tmp_path):
     with pytest.raises(ValueError, match="recette"):
         _launch(store, recipes=())
     msg = ui_optim.launch_message([4, 5])
-    assert "2 jobs déposés : n°4, n°5" in msg and "4. Suivre" in msg and "n°4 y est sélectionné" in msg
+    assert "2 jobs déposés : n°4, n°5" in msg and "3. Suivre" in msg and "n°4 y est sélectionné" in msg
     assert "Job déposé : n°9" in ui_optim.launch_message([9])
 
 
@@ -1019,15 +1019,15 @@ def test_menus_relus_d_apres_l_etat_du_serveur(monkeypatch):
     """Un checkpoint ou un jeu arrivés après le démarrage apparaissent ; un checkpoint disparu est décoché."""
     monkeypatch.setattr(ui_optim, "source_choices", lambda: [("a", "a.pt")])
     monkeypatch.setattr(ui_optim, "dataset_choices", lambda: [("jeu", "jeu")])
-    sources, sources_hint, calibration, calibration_hint = ui_optim.menu_updates(["a.pt", "disparu.pt"], None)
-    assert sources["choices"] == [("a", "a.pt")] and sources["value"] == ["a.pt"]
+    sources, sources_hint, calibration, calibration_hint = ui_optim.menu_updates("a.pt", None)
+    assert sources["choices"] == [("a", "a.pt")] and sources["value"] == "a.pt"
     assert calibration["choices"] == [("jeu", "jeu")] and calibration["value"] == "jeu"
     assert "λ" in sources_hint and "rover" in calibration_hint
     monkeypatch.setattr(ui_optim, "source_choices", lambda: [])
     monkeypatch.setattr(ui_optim, "dataset_choices", lambda: [])
-    sources, sources_hint, calibration, calibration_hint = ui_optim.menu_updates(["a.pt"], "jeu")
-    assert sources["value"] == [] and calibration["value"] is None
-    assert "vague 2" in sources_hint and "Ajouter des images" in calibration_hint     # états vides : quoi faire
+    sources, sources_hint, calibration, calibration_hint = ui_optim.menu_updates("a.pt", "jeu")
+    assert sources["value"] is None and calibration["value"] is None
+    assert "Fine-tunez" in sources_hint and "Ajouter des images" in calibration_hint     # états vides : quoi faire
 
 
 def test_cli_analyse_et_codes_de_retour_constants():
@@ -1083,3 +1083,17 @@ def test_round_weights_levels_and_error():
     assert ((codes * scale - w) ** 2).sum() <= ((c_max * s_max - w) ** 2).sum() + 1e-6
     with pytest.raises(ValueError):
         ptq.build_mixed(None, (1, 16, 16), None, bits=5)
+
+
+def test_verify_compte_les_symboles_apres_la_mediane(monkeypatch):
+    """! @brief export.verify compte round(y - médiane), comme evaluate.fidelity : 0,4 et 0,6 donnent le même symbole une fois la médiane 0,4 retirée."""
+    pytest.importorskip("aidge_core")
+    from aidge_in_space.optim import export
+    ref = np.array([[[[0.4]], [[0.0]]]], dtype=np.float32)
+    out = np.array([[[[0.6]], [[0.0]]]], dtype=np.float32)
+    monkeypatch.setattr(export, "run_binary", lambda binary, tile, shape: out)
+    tiles = [np.zeros((3, 1, 1), dtype=np.float32)]
+    sans = export.verify("b", tiles, lambda t: ref, lambda t: ref)
+    avec = export.verify("b", tiles, lambda t: ref, lambda t: ref, medians=[0.4, 0.0])
+    assert sans["symbols_identical_pct"] == 50.0
+    assert avec["symbols_identical_pct"] == 100.0 and avec["ok"] is True
