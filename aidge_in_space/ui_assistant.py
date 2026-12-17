@@ -8,9 +8,9 @@ Garde-fou : l'assistant dépense des quotas d'API gratuits. Il est désactivé (
 l'interface est joignable depuis une autre machine, sauf si AIDGE_ASSISTANT_TRUSTED_AUTH=1 atteste qu'une
 authentification la protège. Il l'est aussi sans LITELLM_MASTER_KEY.
 
-Plateforme : quand l'interface lance son serveur MCP (AIDGE_UI_MCP=1, voir ui_mcp.status()), l'assistant en est client
-et peut tester un modèle, mesurer, lancer et suivre une optimisation (rag/mcp_tools.py). Sinon il ne lit que la
-documentation.
+Plateforme : quand l'interface lance son serveur MCP (par défaut, voir ui_mcp.status()), l'assistant en est client et
+peut tester un modèle, mesurer, lancer et suivre un entraînement ou une optimisation (rag/mcp_tools.py). Sinon il ne lit
+que la documentation.
 """
 import ipaddress
 import os

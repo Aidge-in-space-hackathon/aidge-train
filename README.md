@@ -234,14 +234,14 @@ flowchart LR
 | `AIDGE_UI_BIND` | `127.0.0.1` | sous Docker, adresse de l'hôte qui publie le port 7860 |
 | `AIDGE_MAX_UPLOAD_MB` | `500` | taille maximale d'un dépôt d'images |
 | `AIDGE_ATTENTE_MAX` | `120` | attente maximale du lanceur, en secondes |
-| `AIDGE_UI_MCP` | non défini | `1` : lance le serveur MCP de l'interface (voir ci-dessous) et donne ses outils à l'assistant |
-| `AIDGE_UI_MCP_TRUSTED_AUTH` | non défini | `1` : autorise le MCP sur une interface exposée au réseau, à condition qu'une authentification que les clients MCP savent traverser la protège |
+| `AIDGE_UI_MCP` | `1` | `1` : lance le serveur MCP de l'interface (voir ci-dessous) et donne ses outils à l'assistant ; `0` le désactive partout |
+| `AIDGE_UI_MCP_TRUSTED_AUTH` | `1` | `1` : sert le MCP même sur une interface joignable du réseau ; `0` le refuse sur une interface exposée (voir ci-dessous) |
 
 Les variables de l'assistant sont dans la section [Assistant RAG](#assistant-rag). Sous Docker, ces valeurs se placent dans l'environnement ou dans un fichier `.env` (modèle : [`.env.example`](.env.example)), jamais versionné.
 
 ## Accès MCP pour les agents
 
-Un agent IA (Claude Code, Claude Desktop, ou tout client [MCP](https://modelcontextprotocol.io)) peut piloter la plateforme par neuf outils, qui reprennent les actions principales de l'interface avec des paramètres simples (entiers, listes, valeurs par défaut) :
+Un agent IA (Claude Code, Claude Desktop, ou tout client [MCP](https://modelcontextprotocol.io)) peut piloter la plateforme par onze outils, qui reprennent les actions principales de l'interface avec des paramètres simples (entiers, listes, valeurs par défaut) :
 
 | Outil | Action |
 | :- | :- |
@@ -254,10 +254,14 @@ Un agent IA (Claude Code, Claude Desktop, ou tout client [MCP](https://modelcont
 | `analyze_optim` | analyser une optimisation Aidge sans rien lancer (onglet 5) |
 | `launch_optim` | mettre des optimisations Aidge dans la file (onglet 5) |
 | `list_optim_jobs` | suivre les optimisations lancées : statut, étape, progression |
+| `launch_train` | mettre un ou plusieurs fine-tunings dans la file, exécutés en arrière-plan par le worker sur le GPU partagé (onglet 1) |
+| `list_train_jobs` | suivre les entraînements lancés : statut, progression |
 
 Les résultats reviennent en JSON (tableaux de mesures, pas d'images). Les événements de l'interface elle-même (boutons, menus, rafraîchissements, chat) sont privés : ni l'API Gradio ni le MCP ne les exposent.
 
-**Activer le serveur** : définir `AIDGE_UI_MCP=1` avant de lancer l'interface (venv : `set AIDGE_UI_MCP=1` dans l'invite de commandes Windows, `$env:AIDGE_UI_MCP=1` dans PowerShell, `export AIDGE_UI_MCP=1` ailleurs, avant le lanceur ; Docker : dans `.env`). Au démarrage, l'interface affiche l'adresse du serveur, `http://127.0.0.1:7860/gradio_api/mcp/`. Les outils sont aussi décrits dans la page de l'interface : lien « Use via API » en bas, onglet MCP.
+**Lancer un entraînement** : donner `name` et `dataset` (ou `name` et `split`). Sans préréglage, `launch_train` lance un entraînement complet de 20 000 pas ; pour un premier essai, prendre `preset` = `test_rapide` (200 pas). Les autres préréglages sont `echelle_debit_minimal` (5 jobs) et `recuperation`, qui reprend la base, la qualité et le λ du checkpoint de départ. Un réglage donné l'emporte sur celui du préréglage, et la réponse rappelle les réglages de chaque job. Les splits, jeux d'images et checkpoints doivent figurer dans ce que donne `list_options` ; une combinaison incompatible est refusée avec un message. Un appel crée au plus 10 jobs.
+
+**Activer le serveur** : il est lancé par défaut, si le paquet `mcp` est installé. Dans un venv créé avant son ajout, relancer `pip install -r requirements.txt` ; sans lui, l'interface démarre sans MCP et affiche un message. Au démarrage, l'interface affiche l'adresse du serveur, `http://127.0.0.1:7860/gradio_api/mcp/`. Pour le couper, définir `AIDGE_UI_MCP=0` avant de lancer l'interface (venv : `set AIDGE_UI_MCP=0` dans l'invite de commandes Windows, `$env:AIDGE_UI_MCP=0` dans PowerShell, `export AIDGE_UI_MCP=0` ailleurs, avant le lanceur ; Docker : dans `.env`). Les outils sont aussi décrits dans la page de l'interface : lien « Use via API » en bas, onglet MCP.
 
 **Brancher un agent** :
 
@@ -267,7 +271,9 @@ claude mcp add --transport http aidge http://127.0.0.1:7860/gradio_api/mcp/
 
 Un client qui ne parle que stdio passe par `npx mcp-remote http://127.0.0.1:7860/gradio_api/mcp/`.
 
-**Garde-fou** : `launch_optim` met des jobs dans la file et le MCP n'a pas d'authentification propre. Le serveur est donc refusé (message au démarrage, l'interface démarre sans lui) quand l'interface est joignable depuis une autre machine (`AIDGE_UI_HOST` ou, sous Docker, `AIDGE_UI_BIND` non local), sauf si `AIDGE_UI_MCP_TRUSTED_AUTH=1`. Sur l'instance déployée, la page de connexion d'Authelia bloque les clients MCP : passer par un tunnel SSH vers le port 7860 du serveur, ou par une règle Authelia dédiée à `/gradio_api/mcp/` avec une authentification par en-tête.
+**Garde-fou** : le MCP n'a pas d'authentification propre. `launch_train` et `launch_optim` mettent des jobs dans la file, et les entraînements tournent sur le GPU partagé. Sans authentification devant l'interface, toute personne qui peut l'atteindre peut donc lancer des entraînements et des optimisations.
+
+Par défaut (`AIDGE_UI_MCP_TRUSTED_AUTH=1`), le MCP est servi même quand l'interface est joignable depuis une autre machine (`AIDGE_UI_HOST` ou, sous Docker, `AIDGE_UI_BIND` non local). Pour le refuser sur une interface exposée, définir `AIDGE_UI_MCP_TRUSTED_AUTH=0` : le serveur ne démarre pas (message au démarrage, l'interface démarre sans lui). Pour le couper partout, `AIDGE_UI_MCP=0`. Ces deux variables ne coupent que `/gradio_api/mcp/` : l'interface web et l'API Gradio permettent toujours de lancer des jobs à qui les atteint. Seule une authentification devant l'interface, ou une adresse locale, protège la file. Une page de connexion comme celle d'Authelia bloque les clients MCP : pour un accès distant, passer par un tunnel SSH vers le port 7860 du serveur, ou par une règle Authelia dédiée à `/gradio_api/mcp/` avec une authentification par en-tête.
 
 **Limite** : `benchmark` et `check_backends` peuvent durer plusieurs minutes ; certains clients MCP abandonnent un appel avant la fin. Commencer par peu d'images et `real_rate` à faux.
 
@@ -289,7 +295,7 @@ flowchart LR
     R --> B["BM25"]
     R --> C[("Chroma<br/>rag/index/")]
     R --> V["Voyage AI<br/>voyage-4, rerank-2.5-lite"]
-    AG -. "outil platform_tools<br/>(AIDGE_UI_MCP=1)" .-> M["Serveur MCP de l'interface<br/>aidge_in_space/ui_mcp.py"]
+    AG -. "outil platform_tools<br/>(MCP)" .-> M["Serveur MCP de l'interface<br/>aidge_in_space/ui_mcp.py"]
     S["rag/sources.yaml"] --> I["Ingestion<br/>rag/ingest.py"] --> C
 ```
 
@@ -297,7 +303,7 @@ flowchart LR
 - **Découpage** : par section (titres Markdown et reStructuredText, table des matières des PDF), en passages d'environ 800 tokens avec 100 de chevauchement. Chaque passage garde son fichier, sa page et sa section.
 - **Recherche** : BM25 et vecteurs Chroma fusionnés par RRF, rerank Voyage des 8 meilleurs candidats, 5 passages rendus au LLM.
 - **Agent** : il appelle le LLM au plus 4 fois par question, 6 avec la plateforme. Son registre d'outils ([`rag/tools.py`](rag/tools.py)) contient `search_docs`.
-- **Plateforme** : avec `AIDGE_UI_MCP=1`, l'assistant utilise aussi les outils du [serveur MCP](#accès-mcp-pour-les-agents) ([`rag/mcp_tools.py`](rag/mcp_tools.py)) : « Teste le modèle factorisé sur kodim05 », « Où en sont les optimisations ? ». L'en-tête du panneau indique « Outils de la plateforme actifs (MCP) ». Les outils ne sont chargés que si la question les demande, pour ménager les quotas. L'assistant a pour consigne de faire confirmer les paramètres avant de lancer une optimisation ; un job lancé par erreur s'annule dans l'onglet 5. Sans serveur MCP, il ne répond que sur la documentation.
+- **Plateforme** : quand le serveur MCP est lancé (par défaut), l'assistant utilise aussi les outils du [serveur MCP](#accès-mcp-pour-les-agents) ([`rag/mcp_tools.py`](rag/mcp_tools.py)) : « Teste le modèle factorisé sur kodim05 », « Où en sont les optimisations ? ». L'en-tête du panneau indique « Outils de la plateforme actifs (MCP) ». Les outils ne sont chargés que si la question les demande, pour ménager les quotas. L'assistant a pour consigne de faire confirmer les paramètres avant de lancer un entraînement ou une optimisation ; un job lancé par erreur s'annule dans l'onglet 2 ou 5. Sans serveur MCP, il ne répond que sur la documentation.
 
 ### Mise en route en local
 

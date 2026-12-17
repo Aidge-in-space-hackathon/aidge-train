@@ -1,8 +1,8 @@
 """! @brief Interface Gradio de la plateforme : entraîner, suivre, tester, valider et optimiser un modèle.
 
 Lancement : @c python -m aidge_in_space.app puis http://127.0.0.1:7860. Les actions principales sont aussi
-exposées, avec des paramètres simples, par l'API Gradio (gradio_client) et comme outils MCP avec AIDGE_UI_MCP=1 : voir
-ui_mcp.TOOLS. Les événements de l'interface elle-même sont privés.
+exposées, avec des paramètres simples, par l'API Gradio (gradio_client) et comme outils MCP (actif par défaut,
+AIDGE_UI_MCP=0 pour le désactiver) : voir ui_mcp.TOOLS. Les événements de l'interface elle-même sont privés.
 Les onglets 1, 2 et 5 viennent de aidge_in_space.ui_training et aidge_in_space.ui_optim ; la bulle de
 l'assistant, de aidge_in_space.ui_assistant.
 """

@@ -945,7 +945,7 @@ def _num(field, v):
 
     @throws ValueError si la valeur est vide ou n'est pas un nombre.
     """
-    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
         raise ValueError(f"{field} : un nombre est attendu.")
     return int(v) if float(v) == int(v) else v
 
