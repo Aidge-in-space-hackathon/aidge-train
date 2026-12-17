@@ -141,6 +141,7 @@ def test_module_de_config_sans_torch_ni_aidge():
 # ------------------------------------------------------------------ fonctions pures
 
 def test_detection_sans_effet_un_seul_signal_suffit():
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.optim.ptq import no_effect_signals
     a, b = {"Conv": 1}, {"Conv": 1, "Quantizer": 2}
@@ -205,6 +206,7 @@ def test_decoupage_en_tuiles():
 
 
 def test_analyse_du_rapport_de_quantifiabilite():
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.optim.graph import parse_quantizability
     out = parse_quantizability("- [ok] Conv2D x3\n- [?] Sqrt x3\n")
@@ -215,6 +217,7 @@ def test_analyse_du_rapport_de_quantifiabilite():
 
 
 def test_comparaison_memoire_a_la_bram():
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.optim.memory import summarize
     # N=64, tuile 64, mixte : valeurs de la conception
@@ -615,7 +618,7 @@ def test_l_onglet_5_suit_un_parcours_en_etapes(tmp_path, monkeypatch):
     assert titles == ["1. Modèle à optimiser", "2. Recette", "3. Analyser ou lancer", "Analyse",
                       "4. Suivre les optimisations", "Budget mémoire", "5. Comparer les variantes", "Télécharger le code"]
     recipes = next(b for b in blocks if isinstance(b, gr.CheckboxGroup) and b.label == "Recettes")
-    assert recipes.value == ["mixte"] and {v for _, v in recipes.choices} == set(config_recipes())
+    assert recipes.value == ["mixte"] and {v for _, v in recipes.choices} <= set(config_recipes())   # l interface proposera mixte4 en vague 2
     assert all(not b.open for b in blocks if isinstance(b, gr.Accordion))       # options et aide repliées
     assert sum(isinstance(b, gr.File) for b in blocks) == 1                     # une seule zone de téléchargement
     texts = " ".join(b.value or "" for b in blocks if isinstance(b, gr.Markdown))
@@ -624,7 +627,7 @@ def test_l_onglet_5_suit_un_parcours_en_etapes(tmp_path, monkeypatch):
 
 def config_recipes():
     """Recettes du contrat."""
-    from aidge_in_space.optim.config import RECIPES
+    from aidge_in_space.optim.config import ACCEPTED_RECIPES as RECIPES
     return RECIPES
 
 
@@ -708,6 +711,7 @@ def test_recettes_expliquees_et_retour_apres_lancer(tmp_path):
 # ------------------------------------------------------------------ générateur C : fonctions sans graphe
 
 def test_virgule_fixe():
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.optim.export_c import ExportCError, fixed_point
     # Valeurs du spike
@@ -726,6 +730,7 @@ def test_virgule_fixe():
 @pytest.fixture
 def small_setup(workspace):
     """Petit encodeur, tuiles de calibration et de contrôle."""
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.optim import ptq
     enc = freeze(workspace["model"].g_a).eval()
@@ -819,6 +824,7 @@ def test_generateur_c_refuse_un_graphe_flottant_entier(small_setup):
 @pytest.mark.slow
 def test_pipeline_sans_compilateur_export_seul(workspace, monkeypatch):
     """De bout en bout, sans compiler : FP32, INT8 sans effet, mixte ; rapport, zip, puis découverte par le plugin."""
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.codecs import aidge_variants
     from aidge_in_space.optim import export, pipeline
@@ -853,6 +859,7 @@ def test_pipeline_sans_compilateur_export_seul(workspace, monkeypatch):
 
 @pytest.mark.slow
 def test_pipeline_arret_demande_ne_laisse_rien(workspace):
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.optim import pipeline
     calls = []
@@ -866,6 +873,7 @@ def test_pipeline_arret_demande_ne_laisse_rien(workspace):
 
 
 def test_pipeline_donnees_absentes(workspace):
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.optim import pipeline
     with pytest.raises(ConfigError, match="checkpoint"):
@@ -907,6 +915,7 @@ def test_export_cpp_compile_et_verifie(small_setup):
 
 def test_compilation_interrompue(tmp_path):
     """Une demande d'arrêt pendant la compilation tue le compilateur."""
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.optim import export
     (tmp_path / "a.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
@@ -926,6 +935,7 @@ def test_compilation_interrompue(tmp_path):
 @pytest.mark.skipif(os.name == "nt", reason="compilateur factice en script sh")
 def test_compilation_bavarde_ne_bloque_pas(tmp_path, monkeypatch):
     """Plus de stderr que la capacité d'un tube : l'échec remonte tout de suite, avec la fin du message."""
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.optim import export
     monkeypatch.setattr(export, "COMPILE_TIMEOUT_S", 30)
@@ -953,6 +963,7 @@ def test_nom_libre_sans_effet_sur_le_c(name):
 
 def test_dossier_de_resultats_qui_n_en_est_pas_un_refuse(workspace):
     """--out sur un dossier de checkpoints ne le détruit pas ; un résultat précédent peut être remplacé."""
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space.optim import pipeline
     out = workspace["root"] / "precieux"
@@ -968,6 +979,7 @@ def test_dossier_de_resultats_qui_n_en_est_pas_un_refuse(workspace):
 
 def test_erreur_sqlite_sur_une_etape_ne_fait_pas_echouer_le_job(tmp_path, monkeypatch, capsys):
     """Une base verrouillée perd la progression de l'étape, jamais le travail du job."""
+    pytest.importorskip("aidge_core")      # avant aidge_quantization : DLL sous Windows
     pytest.importorskip("aidge_quantization")
     from aidge_in_space import optimize
     from aidge_in_space.optim import pipeline
@@ -1020,3 +1032,54 @@ def test_menus_relus_d_apres_l_etat_du_serveur(monkeypatch):
 
 def test_cli_analyse_et_codes_de_retour_constants():
     assert (EXIT_DONE, EXIT_CONFIG) == (0, 2)
+
+
+# ------------------------------------------------------------------ refonte v2 : recettes, médiane, lignée, arrondi 4 bits
+
+def test_recipes_offer_mixte4_and_still_read_int8():
+    """! @brief mixte4 est une recette ; int8 n'est plus offerte mais un ancien job se relit, sans exception."""
+    from aidge_in_space.optim.config import ACCEPTED_RECIPES, RECIPES
+    assert "mixte4" in RECIPES and "int8" not in RECIPES and "int8" in ACCEPTED_RECIPES
+    old = OptimConfig.from_dict(base_config(recipes=["int8", "mixte"]))
+    assert old.recipes == ["fp32", "int8", "mixte"]
+    assert OptimConfig.from_dict(base_config(recipes=["mixte4"])).recipes == ["fp32", "mixte4"]
+
+
+def test_fidelity_counts_symbols_after_the_median():
+    """! @brief Les symboles sont round(y - médiane) : une médiane qui décale l'arrondi change le résultat."""
+    ref = [np.array([[[[0.4]], [[0.4]]]])]
+    cand = [np.array([[[[0.6]], [[0.4]]]])]
+    assert evaluate.fidelity(ref, cand)["symbols_identical_pct"] == 50.0           # round(y) : 0 contre 1
+    assert evaluate.fidelity(ref, cand, medians=[0.2, 0.0])["symbols_identical_pct"] == 100.0   # 0.2 et 0.4 arrondis à 0
+    assert evaluate.symbols_identical_pct(ref[0], cand[0], [0.2, 0.0]) == 100.0
+
+
+def test_lineage_chain_and_missing_parent(tmp_path):
+    """! @brief La lignée suit les parents jusqu'à CompressAI ; un parent absent arrête la chaîne."""
+    from aidge_in_space.optim.pipeline import _lineage_from_checkpoint
+    cks = {"c.pt": {"run": {"job_id": 3}, "parent": {"kind": "checkpoint", "ref": "b.pt"}},
+           "b.pt": {"run": {"job_id": 2}, "pruned": {"N": 64}, "parent": {"kind": "compressai", "ref": "bmshj2018-factorized", "quality": 1}},
+           "d.pt": {"parent": {"kind": "checkpoint", "ref": "gone.pt"}}}
+
+    def load(p):
+        """! @brief Lecture factice."""
+        if p.name not in cks:
+            raise FileNotFoundError(p)
+        return cks[p.name]
+    chain = _lineage_from_checkpoint(tmp_path / "c.pt", tmp_path, load)
+    assert [c["kind"] for c in chain] == ["checkpoint", "checkpoint", "compressai"] and chain[1]["pruned"] is True
+    gone = _lineage_from_checkpoint(tmp_path / "d.pt", tmp_path, load)
+    assert gone[-1] == {"kind": "checkpoint", "ref": "gone.pt", "absent": True}
+
+
+def test_round_weights_levels_and_error():
+    """! @brief L'arrondi 4 bits tient dans [-7, 7] par canal et recherche une échelle d'erreur au plus celle du maximum."""
+    from aidge_in_space.optim import ptq
+    w = torch.randn(8, 4, 5, 5)
+    codes, scale = ptq.round_weights(w, 4)
+    assert codes.abs().max() <= 7 and all(len(torch.unique(codes[o])) <= 15 for o in range(8))
+    _, s_max = ptq.round_weights(w, 4, (1.0,))
+    c_max = ptq.round_weights(w, 4, (1.0,))[0]
+    assert ((codes * scale - w) ** 2).sum() <= ((c_max * s_max - w) ** 2).sum() + 1e-6
+    with pytest.raises(ValueError):
+        ptq.build_mixed(None, (1, 16, 16), None, bits=5)

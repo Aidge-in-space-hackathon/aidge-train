@@ -21,8 +21,8 @@ from ..images import list_images
 from ..nn import freeze
 from ..training import ConfigError
 from ..training.config import resolve_path
-from . import evaluate, export, export_c, graph, memory, ptq, results
-from .config import n_steps
+from . import evaluate, export, export_c, graph, memory, ptq, results, size
+from .config import RECIPE_BITS, n_steps
 
 ## Nombre de tuiles de contrôle tirées dans le jeu d'évaluation (fidélité et vérification des exports).
 N_CONTROL_TILES = 4
@@ -67,6 +67,62 @@ class _Progress:
             self.on_stage(self.step, name)
 
 
+## Profondeur maximale de la chaîne des parents (garde contre un cycle).
+LINEAGE_MAX_DEPTH = 20
+
+
+def _lineage_from_checkpoint(path, ckpt_dir=None, load=None):
+    """! @brief Chaîne des parents d'un checkpoint jusqu'au pré-entraîné (repli local de sources.lineage).
+
+    Le premier maillon est le checkpoint lui-même ; chaque maillon est un dictionnaire @c kind (@c checkpoint ou
+    @c compressai), @c ref, éventuellement @c quality et @c absent (parent introuvable : la chaîne s'arrête).
+    @param path      Checkpoint de départ.
+    @param ckpt_dir  Dossier où chercher les parents ; None : le dossier de @p path.
+    @param load      Fonction chemin -> dictionnaire du checkpoint ; None : torch.load(weights_only=True).
+    @return Liste de dictionnaires, du plus récent au plus ancien.
+    """
+    path = Path(path)
+    ckpt_dir = Path(ckpt_dir) if ckpt_dir else path.parent
+    if load is None:
+        import torch
+        load = lambda p: torch.load(p, map_location="cpu", weights_only=True)
+    chain, seen, current = [], set(), path
+    for _ in range(LINEAGE_MAX_DEPTH):
+        try:
+            ck = load(current)
+        except Exception:
+            chain.append({"kind": "checkpoint", "ref": current.name, "absent": True})
+            break
+        chain.append({"kind": "checkpoint", "ref": current.name, "run": (ck.get("run") or {}).get("job_id"),
+                      "pruned": bool(ck.get("pruned"))})
+        parent = ck.get("parent")
+        if not isinstance(parent, dict):
+            break
+        if parent.get("kind") != "checkpoint":
+            chain.append({"kind": parent.get("kind", "compressai"), "ref": parent.get("ref"), "quality": parent.get("quality")})
+            break
+        seen.add(current.name)
+        if parent.get("ref") in seen:
+            break
+        current = ckpt_dir / str(parent.get("ref"))
+    return chain
+
+
+def _lineage(path):
+    """! @brief Lignée d'un checkpoint : sources.lineage si le module existe, sinon le repli local."""
+    try:
+        from . import sources
+        return sources.lineage(path, config.CKPT_DIR)
+    except (ImportError, AttributeError):
+        return _lineage_from_checkpoint(path, config.CKPT_DIR)
+
+
+def _medians(model):
+    """! @brief Médianes par canal du modèle d'entropie (symboles = round(y - médiane)), ou None si le modèle n'en a pas."""
+    prior = getattr(model, "prior", None)
+    return prior.medians().detach().numpy() if prior is not None and hasattr(prior, "medians") else None
+
+
 def _write_report(report, folder):
     """! @brief Écrit report.json de façon atomique.
 
@@ -104,10 +160,13 @@ def _prepare(cfg):
         raise ConfigError(f"tile : le checkpoint a {model.in_ch} canal(aux), la tuile {cfg.tile[0]} (reçu {cfg.tile})")
     encoder = freeze(model.g_a).eval()
     lam = ck["cfg"]["lmbda"]
-    source = {"codec": cfg.source.codec, "checkpoint": cfg.source.checkpoint, "file_sha256": results.file_sha256(checkpoint),
+    finetuned = graph.is_finetuned(ck)
+    source = {"base": ck["cfg"]["base"] if finetuned else "balle2017", "M": int(getattr(model, "M", model.N)), "codec": cfg.source.codec, "checkpoint": cfg.source.checkpoint, "file_sha256": results.file_sha256(checkpoint),
               "fingerprint": backends.fingerprint(encoder), "in_ch": model.in_ch, "N": model.N,
               "gdn_last": bool(ck["cfg"].get("gdn_last", True)), "lmbda": lam, "step": int(ck.get("step", 0))}
-    return {"model": model, "encoder": encoder, "checkpoint": checkpoint, "source": source, "eval_paths": eval_paths,
+    inventory = size.inventory_from_encoder(encoder)
+    meta = {"base": source["base"], "in_ch": model.in_ch, "N": model.N, "M": source["M"]}
+    return {"inventory": inventory, "meta": meta, "medians": _medians(model), "model": model, "lineage": _lineage(checkpoint), "encoder": encoder, "checkpoint": checkpoint, "source": source, "eval_paths": eval_paths,
             "calib_dir": calib_dir}
 
 
@@ -149,9 +208,8 @@ def analyze(cfg):
     check = aq.check_architecture(g)
     sample = np.zeros((1, *cfg.tile), dtype=np.float32)
     mem = memory.memory_report(g, sample)
-    conv_int8 = sum(int(np.array(n.get_operator().get_output(0)).size) * (1 if "weight" in n.name() else 4)
-                    for n in g.get_nodes() if n.type() == "Producer" and n.name().startswith("conv"))
-    mixed = memory.summarize(mem["peak_bytes"], mem["weights_bytes"] - mem["conv_weights_bytes"] + conv_int8, conv_int8)
+    mixed_w = size.weight_bytes(size.inventory_from_encoder(encoder), "mixte")
+    mixed = memory.summarize(mem["peak_bytes"], mixed_w["total"], mixed_w["conv_weights"])
     return {"source": {"N": model.N, "in_ch": model.in_ch, "lmbda": ck["cfg"]["lmbda"], "step": int(ck.get("step", 0))},
             "tile": list(cfg.tile), "nodes": nodes, "quantizability": report, "check_architecture": bool(check),
             "memory_fp32": mem, "memory_mixte": mixed}
@@ -303,8 +361,9 @@ def _run_recipe(cfg, recipe, data, calibration, control, reference, folder, repo
     progress.stage(f"{recipe} : quantification")
     if recipe == "fp32":
         build = lambda: graph.import_encoder(encoder, tile)
-    elif recipe == "mixte":
-        build = lambda: ptq.build_mixed(encoder, tile, calibration, clip, per_channel)
+    elif recipe in ("mixte", "mixte4"):
+        bits = ptq.BITS_INT4 if recipe == "mixte4" else ptq.BITS_MIXED
+        build = lambda: ptq.build_mixed(encoder, tile, calibration, clip, per_channel, bits)
     else:
         attempt = ptq.try_int8(encoder, tile, calibration, clip, per_channel)
         variant.update({"status": attempt["status"], "reason": attempt["reason"], "signals": attempt["signals"],
@@ -318,8 +377,12 @@ def _run_recipe(cfg, recipe, data, calibration, control, reference, folder, repo
     variant["nodes_after"] = graph.count_nodes(g)
     run = graph.Runner(g)
     variant["memory"] = memory.memory_report(build() if recipe != "int8" else g, calibration[:1])
+    if not variant["memory"]["conv_weights_bytes"]:      # nœuds nommés autrement qu'en conv* (bmshj2018) : recompter par type
+        w = size.weight_bytes(data["inventory"], recipe)
+        variant["memory"] = memory.summarize(variant["memory"]["peak_bytes"], variant["memory"]["weights_bytes"], w["conv_weights"])
     progress.stage(f"{recipe} : fidélité")
-    variant["fidelity"] = evaluate.fidelity([reference(t[None]) for t in control], [run(t[None]) for t in control])
+    variant["fidelity"] = evaluate.fidelity([reference(t[None]) for t in control], [run(t[None]) for t in control],
+                                      data["medians"])
     progress.stage(f"{recipe} : débit-distorsion")
     rd = evaluate.rd_average(data["model"], run, data["eval_paths"], cfg.mode, tile, progress.should_stop)
     if rd is None:
@@ -333,6 +396,10 @@ def _run_recipe(cfg, recipe, data, calibration, control, reference, folder, repo
             variant["_name"] = cfg.name
             _run_locod(variant, sub, build, control, binary, sub / "export", progress)
             variant.pop("_name", None)
+    meta = data["meta"]
+    report["sizes"][recipe] = size.sizes_report(data["inventory"], recipe, meta["base"], meta["in_ch"], meta["N"], meta["M"], tile,
+                                                aidge_peak_bytes=(variant["memory"] or {}).get("peak_bytes"),
+                                                export_dir=Path(folder) / recipe / "export" if cfg.export.generate else None)
 
 
 def _check_out(final):
@@ -375,6 +442,7 @@ def run(cfg, job_id=None, out=None, should_stop=None, on_stage=None, log_path=No
         report = {"schema": results.REPORT_SCHEMA, "id": run_id, "name": cfg.name, "author": cfg.author, "status": "running",
                   "aidge": _versions(), "source": data["source"], "tile": list(tile), "bram_bytes": config.BRAM_BYTES,
                   "n_steps": n_steps(cfg), "config": cfg.to_dict(), "nodes": None, "quantizability": None, "variants": {},
+                  "lineage": data["lineage"], "bits": {r: RECIPE_BITS[r] for r in cfg.recipes}, "sizes": {},
                   "series": {"indicative": indicative, "reason": cfg.evaluate.indicative_reason or None}}
         progress.stage("import du graphe")
         g = graph.import_encoder(encoder, tile)
