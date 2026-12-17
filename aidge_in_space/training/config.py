@@ -5,6 +5,7 @@ faible coût par l'interface et par la file d'attente. Seules les propriétés @
 dont @c init_from désigne un checkpoint élagué lisent ce checkpoint (torch importé à ce moment).
 Le contrat est dans docs/conception_finetuning.md (§ 3 et § 4).
 """
+import copy
 import dataclasses
 import functools
 import math
@@ -175,12 +176,16 @@ class FinetuneConfig:
     amp: bool = False
     ## Graine des générateurs aléatoires.
     seed: int = 1234
+    ## Augmentation des lots d'entraînement et facteur d'époque (training.augment) ; None : default_augment().
+    augment: dict | None = None
 
     def __post_init__(self) -> None:
-        """! @brief Normalise les textes (strip) et les types numériques, puis appelle validate().
+        """! @brief Normalise les textes (strip), les types numériques et l'augmentation, puis appelle validate().
 
         @throws ConfigError si un champ est invalide.
         """
+        from .augment import validate_augment       # import ici : augment importe ConfigError de ce module
+        self.augment = validate_augment(self.augment)
         for f in STR_FIELDS:
             v = getattr(self, f)
             if isinstance(v, str):
@@ -228,6 +233,8 @@ class FinetuneConfig:
         _check(0 < floats["lr_decay_at"] <= 1, "lr_decay_at", "entre 0 (exclu) et 1 attendu", floats["lr_decay_at"])
         _check(isinstance(self.amp, bool), "amp", "booléen attendu", self.amp)
         _check(ints["seed"] >= 0, "seed", "positif ou nul attendu", ints["seed"])
+        from .augment import validate_augment
+        validate_augment(self.augment)
 
     @classmethod
     def from_dict(cls, d: dict) -> "FinetuneConfig":
@@ -252,6 +259,8 @@ class FinetuneConfig:
     def from_job(cls, d: dict) -> "FinetuneConfig":
         """! @brief Relit la configuration stockée dans un job, sans les clés réservées aux colonnes de la base.
 
+        Un job enregistré avant l'augmentation (pas de clé @c augment) garde le comportement de l'époque :
+        augment.legacy_augment() (miroirs seulement), pas le réglage par défaut actuel.
         @param d  Configuration du job (voir to_job()).
         @return La configuration validée.
         @throws ConfigError si c'est un ancien job Ballé 2017 ou si la configuration est invalide.
@@ -260,7 +269,11 @@ class FinetuneConfig:
             raise ConfigError(f"configuration : dictionnaire attendu (reçu {type(d).__name__})")
         if is_legacy_config(d):
             raise ConfigError(LEGACY_MESSAGE)
-        return cls.from_dict({k: v for k, v in d.items() if k not in JOB_KEYS})
+        d = {k: v for k, v in d.items() if k not in JOB_KEYS}
+        if "augment" not in d:
+            from .augment import legacy_augment
+            d["augment"] = legacy_augment()
+        return cls.from_dict(d)
 
     @classmethod
     def from_yaml(cls, path) -> "FinetuneConfig":
@@ -291,6 +304,7 @@ class FinetuneConfig:
         for f in FLOAT_FIELDS:
             d[f] = float(d[f])
         d["lmbda"] = None if self.lmbda is None else float(self.lmbda)
+        d["augment"] = copy.deepcopy(self.augment)       # jamais partagé avec la configuration
         return d
 
     def to_job(self) -> dict:

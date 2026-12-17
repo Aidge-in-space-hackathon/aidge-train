@@ -207,6 +207,17 @@ def stop_code(watcher) -> int:
     return EXIT_STOPPED
 
 
+def _yaml_has_key(path, key: str) -> bool:
+    """! @brief Vrai si le YAML (déjà validé par FinetuneConfig.from_yaml) contient la clé @p key à sa racine.
+
+    @param path  Fichier YAML.
+    @param key   Clé cherchée.
+    @return True si la clé est présente.
+    """
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    return isinstance(data, dict) and key in data
+
+
 def run(args) -> int:
     """! @brief Exécute l'entraînement demandé par les arguments.
 
@@ -231,7 +242,7 @@ def run(args) -> int:
         if not cfg.name:
             cfg = dataclasses.replace(cfg, name=Path(args.config).stem)
 
-    from .training.loop import checkpoint_path, git_commit, select_device, train
+    from .training.loop import checkpoint_augment, checkpoint_path, git_commit, select_device, train
 
     job_id = job.id if job else None
     if job:
@@ -239,6 +250,11 @@ def run(args) -> int:
         job_dir.mkdir(parents=True, exist_ok=True)
         cfg.to_yaml(job_dir / "config.yaml")
     ckpt_path = checkpoint_path(cfg, job_id, out)
+    if not job and not _yaml_has_key(args.config, "augment"):
+        kept = checkpoint_augment(ckpt_path)          # reprise : l'augmentation ne change pas en cours de run
+        if kept is not None and kept != cfg.augment:
+            cfg = dataclasses.replace(cfg, augment=kept)
+            _say("Reprise d'un YAML sans clé « augment » : augmentation du checkpoint conservée.")
     if job:
         store.set_ckpt_path(job_id, str(ckpt_path))
     _say(_describe(cfg, job_id))

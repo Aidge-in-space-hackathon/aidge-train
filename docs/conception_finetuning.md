@@ -4,7 +4,7 @@ Document de référence de la refonte « fine-tuning ». **Il fait foi** pour l'
 
 Statut : **validée le 13 décembre 2026** (décisions de l'utilisateur intégrées aux § 2, § 9, § 10 et § 14). Calendrier : vague 1 (P0) le 20 décembre, vague 2 (P1) le 24, vague 3 (P2) si le temps le permet ; rien de ce qui n'est pas prêt le 27 décembre n'entre dans les livrables du 31.
 
-Branche de travail `feature/finetune` ; le code d'avant la refonte est figé sur la branche `aidge-train-V1`.
+Branche de travail `feature/finetune` ; le code d'avant la refonte est figé sur la branche `aidge-train-V1`. Le § 15 (jeu Viveris, splits par source, augmentation, débits hors en-tête) est sur la branche `feature/viveris`.
 
 ---
 
@@ -136,6 +136,8 @@ Test obligatoire (`tests/test_finetune.py`, sans réseau : poids aléatoires per
 
   Chemins relatifs à `data/train/`. Un dossier source n'apparaît que dans un seul ensemble ; au moins un site entier est réservé au test ; `validate_split()` le vérifie et refuse aussi un dossier absent. Kodak reste un second jeu de test.
 
+**Split automatique** (ajouté le 2026-12-14) : `splits.auto_split()` découpe un jeu en 80 / 10 / 10 et écrit `data/splits/auto-<jeu>-<mode>-<empreinte>.json` (partagé entre interface et worker, jamais réécrit). Il répartit des sous-dossiers entiers quand le jeu en a au moins trois et aucune image à la racine, sinon des images : dans ce second cas, aucun site n'est réservé au test. La preuve de compression reste fondée sur les splits lunaires versionnés.
+
 **Écarts acceptés en vague 1** : `validate_split()` exige en plus que les ensembles `train` et `val` ne soient pas vides, et refuse les dossiers imbriqués entre ensembles (un dossier ne peut pas être le parent ou l'enfant d'un dossier d'un autre ensemble).
 - Gris : luminance BT.601 (`Image.convert("L")`, déjà utilisée par `images.load_image`). RGB : une image dont les trois canaux sont égaux est écartée avec un avertissement, jamais comptée comme couleur.
 
@@ -200,3 +202,72 @@ Fin de chaque vague : `testeur` (suite complète, `ruff`), `redacteur` (docstrin
 2. PCAM au catalogue, téléchargement à la demande, source et absence de licence explicite mentionnées ; 2C en priorité, 2A/2B convertis en gris sinon (décision 6).
 3. Pas de migration SQLite (décision 1) ; contrôle de bout en bout du train binaire avant le checkpoint (décision 2) ; élagage du factorisé seulement, structure prête pour M en vague 2 (décision 3).
 4. Mesure GPU : lancée par l'utilisateur sur le homelab (§ 12), résultat à reporter ici.
+
+## 15. Jeu Viveris, splits par source, augmentation et débits (branche `feature/viveris`)
+
+Complète les §§ 3, 6, 9 et 10 pour le jeu fourni par Viveris. Les choix suivent le contrat validé avec l'utilisateur ; tout écart se signale ici.
+
+### 15.1 Données et installation
+
+- **Source** : un dataset Hugging Face privé de l'équipe, épinglé sur une révision (commit) par `viveris.REVISION`. L'entrée `viveris` de `dataset_catalog.CATALOG` porte donc cette révision à la place de l'empreinte SHA-256. Le téléchargement vérifie le nombre de fichiers reçus : 9 632 en train, 1 248 en test.
+- **Contenu** : tuiles RGB de 64 × 64 px nommées `<source>_NNN.png`, 404 sources en train et 52 en test. Les tuiles sont des **recadrages aléatoires** d'images plus grandes : aucune recomposition en image entière n'est possible. Entraînement et test se font donc en tuiles, avec des patchs de 64 px et la base factorisée.
+- **Fuite** : deux sources du train sont identiques au pixel près à des sources du test. Elles ne sont jamais installées (`viveris.LEAKED_TRAIN_SOURCES`) : le train utile compte 402 sources et 9 584 tuiles. Le test officiel reste intact.
+- **Jeton** : lu dans la seule variable d'environnement `HF_TOKEN`, passé au téléchargement, jamais écrit dans un journal, un message ou un fichier. Absent ou vide : message « jeton Hugging Face manquant », sans trace. Accès refusé ou révision introuvable : message dédié. `docker-compose.yml` transmet `HF_TOKEN` aux services `app` et `worker`, avec la valeur tirée du fichier `.env` ; `docs/deploiement.md` traite des secrets de production.
+- **Installation** : le train est rangé par source dans `data/train/viveris/<source>/`, le test à plat dans `data/viveris-test/`, hors de `data/train`. Le téléchargement passe par `outputs/telechargements/` (`viveris.download_dir`), jamais sous `data/`, car `images.datasets()` y listerait le cache. Une coupure se reprend. L'installation est tout ou rien : train et test sont rangés dans un dossier de préparation, et le jeu n'apparaît qu'une fois les deux prêts. Un `data/train/viveris` présent sans son test est refusé avec un message. La progression compte les images reçues sur 10 880 ; la durée réelle est d'environ 15 minutes.
+
+### 15.2 Splits par source
+
+- `splits/viveris.json` : mode `tous` (valable en gris comme en RGB), `test` vide, `test_set` = `viveris-test`, `crop` = 64. Les listes `train` et `val` contiennent des dossiers `viveris/<source>`.
+- `viveris.split_sources` : graine fixe (1234), 10 % des sources en validation (arrondi), ordre par empreinte SHA-256 de la graine et du nom, donc déterministe. Les 9 groupes de sources qui partagent des pixels (`viveris.LINKED_SOURCES`) restent d'un seul côté. Le fichier se régénère depuis une copie locale avec `python -m aidge_in_space.viveris COPIE`.
+- `splits.auto_split("viveris", ...)` rend ce fichier tel quel. Un découpage aléatoire séparerait des sources liées et prendrait un test dans le train.
+- Clés facultatives de `splits.py` : `test_set` (jeu de test hors `data/train` ; le `test` du split peut alors être vide) et `crop` (côté maximal des patchs, 0 ou absent = libre). Un `crop` supérieur à `split.crop` est refusé (`ConfigError` à l'entraînement, message au lancement). Le mode `tous` se lit dans le mode de la configuration : en RGB, les images grises restent écartées.
+- Validation : `loop._pick_data` tire un échantillon réparti, avec au moins une tuile par source de validation (`spread_sample`). Le nombre d'images vaut le nombre de sources de validation, borné entre `MAX_VAL_IMAGES` (24) et `MAX_VAL_GROUPS` (64). Les premières tuiles d'une seule source ne sont plus prises.
+- Banque : toutes les tuiles restent dans la banque quand elles tiennent (`build_patch_bank`, `keep_all_tiles`), même au-delà de `n_patches` (8 000 par défaut), dans la limite de `MAX_BANK_BYTES`.
+- MS-SSIM exige 176 px de côté. Sur des tuiles de 64 px, la valeur est NaN, la moyenne n'en garde aucune, et les courbes comme la preuve l'indiquent sans erreur.
+
+### 15.3 Augmentation (`training/augment.py`)
+
+- Champ `augment` de `FinetuneConfig`, présent dans la configuration d'un job, dans un YAML et dans le checkpoint (types natifs, relisibles avec `weights_only=True`). Configuration neuve sans la clé : `default_augment()`. Job enregistré sans la clé (avant cette version) : `legacy_augment()`, miroirs horizontal et vertical à 50 %, soit le comportement d'avant. Checkpoint sans la clé : la reprise ne compare pas ce champ et se fait sans changement.
+- Format : `{"factor": 1 à 100, "<technique>": {"on": bool, "p": 0 à 1, "strength": nombre}}`. Une clé inconnue, un type ou une valeur hors bornes lève `ConfigError` avec le nom du champ.
+- Techniques, dans l'ordre d'application (probabilité par défaut 0,5 pour toutes) :
+
+| Technique | Défaut | Force (bornes) | Effet |
+| :- | :- | :- | :- |
+| `hflip`, `vflip` | activées | sans force | miroirs, exacts |
+| `rot90` | activée | sans force | quart de tour de 90°, 180° ou 270°, exact |
+| `rotate` | désactivée | 15° (0 à 180) | rotation libre, coins remplis par réflexion |
+| `crop_resize` | désactivée | 0,2 (0 à 0,5) | fraction retirée, puis zoom |
+| `brightness`, `contrast` | désactivées | 0,2 (0 à 1) | variation relative |
+| `saturation` | désactivée | 0,2 (0 à 1) | RGB seulement |
+| `hue` | désactivée | 0,05 (0 à 0,5) | rotation de teinte, RGB seulement |
+| `gamma` | désactivée | 0,2 (0 à 1) | gris seulement, log2 du gamma |
+| `blur` | désactivée | 1,0 (0 à 3) | flou gaussien, écart-type en px |
+| `noise` | désactivée | 2,0 (0 à 25) | bruit gaussien, écart-type en niveaux 8 bits |
+
+- Pas de case « recadrage aléatoire » : sur une tuile de 64 px, elle ne change rien, et la banque de patchs fait déjà ce travail sur les grandes images. Bruit et flou restent désactivés : ils déplacent le compromis débit / distorsion, et le modèle apprendrait à coder un bruit absent du test.
+- Époque : `factor` fixe l'époque. Une époque compte `n_images × factor` exemples, tirés par une permutation de la graine et de l'époque, sans remise. Exemple : 8 000 patchs et un facteur de 4 donnent 32 000 exemples par époque. Le nombre de pas ne change pas : un facteur plus haut donne moins d'époques pour le même nombre de pas. Le journal écrit au démarrage « Époque : N images x F = E exemples ; S pas x B = V exemples vus, soit X époque(s) » (`epoch_summary`), et chaque ligne d'entraînement porte son numéro d'époque.
+- Application : à chaque pas, sur le lot d'entraînement seulement (`loop.train`). La validation, le test et les fichiers ne sont jamais touchés. Les tirages viennent d'un générateur dérivé de (graine, pas) : une reprise rejoue les mêmes lots et les mêmes transformations. La boucle n'ajoute plus aucun retournement elle-même : les miroirs passent tous par `augment`, sans doublon.
+- Interface (onglet 1, accordéon « Augmentation des données », fermé par défaut) : case, probabilité et force par technique, facteur à côté de la phrase d'époque, et bouton **Aperçu** (8 morceaux du jeu choisi, transformés comme à l'entraînement avec la graine du formulaire, `augment.preview`). Saturation, teinte et gamma sont masquées dans le mode qui ne les utilise pas.
+- `duplicate_config` ne recopie pas `augment` : le formulaire garde ses valeurs courantes (écart connu, à corriger).
+
+### 15.4 Test et preuve (`codecs/entetes.py`, `bench.py`, `proof.py`)
+
+- Chaque mesure donne deux débits : `bpp` (fichier complet, inchangé) et `bpp_hors_entete` (nouvelle colonne du CSV). Pour les classiques, `entetes.py` compte les octets de données : JPEG (ce qui suit chaque SOS), JPEG 2000 (ce qui suit chaque SOD), WebP (bloc VP8 ou VP8L sans son en-tête de trame), BPG (données HEVC).
+- Pour les codecs appris, le flux commence par un en-tête de 9 octets (signature, version, dimensions, canaux) ; l'hyperprior ajoute 4 octets de longueur devant z. Le hors en-tête retire ces octets, le fichier complet les garde.
+- Anciens CSV sans la colonne, ou campagne dont une ligne ne l'a pas : `bench.rate_column` prend `bpp` pour toute la campagne, sans jamais mélanger. La preuve l'écrit (« fichier complet (repli) »). Les anciens CSV restent rechargeables.
+- BD-rate et gains de la preuve se calculent sur le débit hors en-tête ; la colonne « débit utilisé » le nomme. Le tableau de la preuve montre côte à côte « bpp à 28 dB, hors en-tête » et « bpp à 28 dB, fichier complet ».
+- Mesures de référence du spike (10 tuiles de test, à 30 dB) :
+  - en-tête JPEG de 625 octets (tables standard) ou 303 octets (tables optimisées, `optimize=True`, celles de la plateforme) ;
+  - en-tête JPEG 2000 de 157 octets (.j2k) ou 242 octets (.jp2) ;
+  - en-tête BPG de 13 octets ;
+  - tuiles compressées une à une : le débit dépasse celui de la même matière en mosaïque de 24 tuiles d'un facteur 2,6 pour JPEG, 1,5 pour JPEG 2000 et 1,2 pour BPG.
+- Jeu par défaut de la preuve : `viveris-test` s'il est installé (`proof.pick_datasets`), sinon le comportement d'avant (jeu lunaire du mode, puis Kodak). Le menu « Jeux de la preuve » est à choix multiple, à côté du bouton « Preuve de compression » ; Kodak, Curiosity et les autres restent proposés.
+- `proof_images` : pour `viveris-test`, la première tuile de chaque source, réparties régulièrement, soit 52 images (une par source). Les autres jeux gardent leurs premières images (`PROOF_MAX_IMAGES`, 8).
+- JPEG 2000 sur une campagne de moins de 256 × 256 px : débits cibles hors en-tête (`J2K_SMALL_BPP` : 0,03 à 1,5 bpp en gris, 0,2 à 5 bpp en RGB). `Jpeg2000.options` ajoute au débit cible celui de l'en-tête, mesuré par un premier codage.
+- Un split de mode `tous` convient aux deux modes : `proof.split_modes` et `pick_datasets` ne filtrent rien à tort.
+- MS-SSIM sous 176 px : le BD-rate MS-SSIM est refusé avec la raison « MS-SSIM indisponible (images de moins de 176 px de côté) », sans erreur.
+
+### 15.5 Points ouverts
+
+- Le plancher par défaut de la preuve reste 28 dB : il n'a pas été recalé pour les tuiles de 64 px (mesures de référence à 30 dB). Toute modification se note dans le compte rendu, comme au § 14.
+- `duplicate_config` ne recopie pas l'augmentation (§ 15.3).

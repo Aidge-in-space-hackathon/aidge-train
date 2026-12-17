@@ -7,7 +7,10 @@ Un split est un fichier JSON, sans aucune image :
 
 Les entrées sont des dossiers ou des images, en chemins relatifs à data/train (config.TRAIN_DIR). Une entrée
 n'apparaît que dans un seul ensemble et n'en contient pas une d'un autre ensemble ; chaque ensemble en a au
-moins une. Les splits écrits à la main sont versionnés dans splits/ ; les splits automatiques (auto_split())
+moins une. Deux clés facultatives : @c test_set nomme un jeu de test rangé hors de data/train (@c test peut alors être vide),
+@c crop borne le côté des morceaux d'entraînement. Le mode @c "tous" vaut pour le gris et le RGB.
+
+Les splits écrits à la main sont versionnés dans splits/ ; les splits automatiques (auto_split())
 sont générés dans data/splits/, partagé entre l'interface et le worker.
 Contrat : docs/conception_finetuning.md (§ 9). Module sans torch.
 """
@@ -20,13 +23,17 @@ from pathlib import Path, PurePosixPath
 import numpy as np
 from PIL import Image
 
-from . import config
+from . import config, viveris
 from .training.config import MODES, ConfigError
 
 ## Ensembles d'un split, dans l'ordre.
 PARTS = ("train", "val", "test")
-## Clés acceptées dans le fichier JSON.
+## Clés obligatoires du fichier JSON.
 KEYS = ("name", "mode") + PARTS
+## Clés facultatives du fichier JSON.
+OPTIONAL_KEYS = ("test_set", "crop")
+## Mode d'un split valable en gris comme en RGB.
+SPLIT_ALL = "tous"
 ## Extensions d'images reconnues (les mêmes que aidge_in_space.images.IMAGE_EXTS, sans importer torch).
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
 ## Part d'un split automatique réservée à la validation, et autant au test (au moins une entrée chacun).
@@ -48,7 +55,7 @@ class Split:
 
     ## Nom du split (par exemple « lunaire-v1 »).
     name: str
-    ## Mode d'image : @c "gris" ou @c "rgb".
+    ## Mode d'image : @c "gris", @c "rgb" ou SPLIT_ALL.
     mode: str
     ## Dossiers d'entraînement, relatifs à data/train.
     train: tuple
@@ -56,6 +63,10 @@ class Split:
     val: tuple
     ## Dossiers de test (jamais vus pendant le fine-tuning).
     test: tuple
+    ## Jeu de test rangé hors de data/train (dossier de data), vide si le test est dans @c test.
+    test_set: str = ""
+    ## Côté maximal des morceaux d'entraînement, en pixels (0 : libre).
+    crop: int = 0
 
     def folders(self, part: str) -> tuple:
         """! @brief Dossiers d'un ensemble.
@@ -88,13 +99,13 @@ def _folder_list(part, value):
 def split_from_dict(d: dict) -> Split:
     """! @brief Construit un Split depuis le dictionnaire d'un fichier JSON.
 
-    @param d  Dictionnaire avec les clés KEYS.
+    @param d  Dictionnaire avec les clés KEYS, et au choix OPTIONAL_KEYS.
     @return Le split (non validé contre le disque : voir validate_split()).
     @throws ConfigError si une clé manque ou est inconnue, ou si une valeur est invalide.
     """
     if not isinstance(d, dict):
         raise ConfigError("split : un objet JSON est attendu à la racine")
-    unknown = [k for k in d if k not in KEYS]
+    unknown = [k for k in d if k not in KEYS + OPTIONAL_KEYS]
     if unknown:
         raise ConfigError(f"split : clé inconnue : {unknown[0]!r}")
     missing = [k for k in KEYS if k not in d]
@@ -102,9 +113,15 @@ def split_from_dict(d: dict) -> Split:
         raise ConfigError(f"split : clé manquante : {missing[0]!r}")
     if not isinstance(d["name"], str) or not d["name"].strip():
         raise ConfigError(f"split : nom non vide attendu (reçu {d['name']!r})")
-    if d["mode"] not in MODES:
-        raise ConfigError(f"split : mode gris ou rgb attendu (reçu {d['mode']!r})")
-    return Split(d["name"].strip(), d["mode"], *(_folder_list(p, d[p]) for p in PARTS))
+    if d["mode"] not in (*MODES, SPLIT_ALL):
+        raise ConfigError(f"split : mode gris, rgb ou tous attendu (reçu {d['mode']!r})")
+    test_set = d.get("test_set", "")
+    if not isinstance(test_set, str) or any(c in test_set for c in "/\\:") or test_set.strip(".") != test_set:
+        raise ConfigError(f"split : « test_set » doit être un nom de dossier simple (reçu {test_set!r})")
+    crop = d.get("crop", 0)
+    if isinstance(crop, bool) or not isinstance(crop, int) or crop < 0:
+        raise ConfigError(f"split : « crop » doit être un entier positif ou nul (reçu {crop!r})")
+    return Split(d["name"].strip(), d["mode"], *(_folder_list(p, d[p]) for p in PARTS), test_set, crop)
 
 
 def load_split(path) -> Split:
@@ -152,7 +169,8 @@ def _check_disjoint(split: Split):
 def validate_split(split: Split, root=None) -> Split:
     """! @brief Vérifie un split contre le disque.
 
-    Chaque ensemble a au moins une entrée ; aucune entrée n'apparaît dans deux ensembles (ni ne contient
+    Chaque ensemble a au moins une entrée (le test peut être vide si et seulement si @c test_set est rempli, et
+    le dossier de ce jeu n'est pas exigé) ; aucune entrée n'apparaît dans deux ensembles (ni ne contient
     une entrée d'un autre ensemble) ; chaque dossier ou image existe sous @p root.
     @param split  Split à vérifier.
     @param root   Dossier des données ; None : config.TRAIN_DIR (lu à l'appel).
@@ -161,7 +179,7 @@ def validate_split(split: Split, root=None) -> Split:
     """
     root = Path(root) if root is not None else Path(config.TRAIN_DIR)
     for part in PARTS:
-        if not split.folders(part):
+        if not split.folders(part) and not (part == "test" and split.test_set):
             what = "au moins un site entier doit être réservé au test" if part == "test" else "dossier attendu"
             raise ConfigError(f"split « {split.name} » : ensemble « {part} » vide ({what})")
     _check_disjoint(split)
@@ -257,6 +275,8 @@ def auto_split(dataset: str, mode: str, train_dir=None) -> Path:
     Sinon ce sont les images, dans un ordre pseudo-aléatoire reproductible (empreinte du chemin). La validation
     et le test reçoivent chacun AUTO_HELD_OUT des entrées, au moins une.
     En RGB, les images grises sont écartées avant le découpage.
+    Le jeu Viveris fait exception : son split par source (splits/viveris.json) est toujours rendu tel quel, un
+    découpage aléatoire séparerait des sources liées et prendrait un test dans le train.
     Le nom du fichier contient une empreinte du découpage : un split déjà écrit n'est jamais modifié, un jeu
     qui a changé en produit un nouveau.
     @param dataset    Nom du jeu (dossier de data/train).
@@ -268,6 +288,11 @@ def auto_split(dataset: str, mode: str, train_dir=None) -> Path:
     train_dir = Path(config.TRAIN_DIR if train_dir is None else train_dir)
     if mode not in MODES:
         raise ConfigError(f"split : mode gris ou rgb attendu (reçu {mode!r})")
+    if dataset == viveris.TRAIN_SET:
+        path = splits_dir() / f"{viveris.TRAIN_SET}.json"
+        if not path.is_file():
+            raise ConfigError(f"split introuvable : {path}")
+        return path
     root = train_dir / (dataset or "")
     if not dataset or not root.is_dir():
         raise ConfigError("Choisissez un jeu d'images pour le split automatique (ou ajoutez-en un avec "
