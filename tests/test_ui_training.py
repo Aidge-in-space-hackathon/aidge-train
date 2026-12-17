@@ -635,6 +635,12 @@ def test_app_build_contient_les_onglets(store, tmp_path, monkeypatch):
     assert labels == {"1. Fine-tuner", "2. Suivre", "3. Tester", "4. Valider", "5. Optimisation Aidge"}
     ids = {getattr(b, "id", None) for b in demo.blocks.values() if isinstance(b, gr.Tab)}
     assert ids == {"entrainement", "suivi", "tester", "valider", "optimisation"}
+    # Gradio numérote les onglets d'après les enfants de gr.Tabs : un autre composant (gr.State…) à ce niveau décale
+    # les suivants, et l'onglet ouvert remplace son voisin dans la barre (« 3. Tester » à la place de « 4. Valider »).
+    tabs = next(b for b in demo.blocks.values() if isinstance(b, gr.Tabs))
+    assert [getattr(c, "id", None) for c in tabs.children if isinstance(c, gr.Tab)] == [
+        "entrainement", "suivi", "tester", "valider", "optimisation"]
+    assert [type(c).__name__ for c in tabs.children if not isinstance(c, gr.Tab)] == []
 
 
 def test_app_parse_users():
