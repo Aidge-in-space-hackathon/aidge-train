@@ -227,15 +227,15 @@ Complète les §§ 3, 6, 9 et 10 pour le jeu fourni par Viveris. Les choix suive
 
 ### 15.3 Augmentation (`training/augment.py`)
 
-- Champ `augment` de `FinetuneConfig`, présent dans la configuration d'un job, dans un YAML et dans le checkpoint (types natifs, relisibles avec `weights_only=True`). Configuration neuve sans la clé : `default_augment()`. Job enregistré sans la clé (avant cette version) : `legacy_augment()`, miroirs horizontal et vertical à 50 %, soit le comportement d'avant. Checkpoint sans la clé : la reprise ne compare pas ce champ et se fait sans changement.
+- Champ `augment` de `FinetuneConfig`, présent dans la configuration d'un job, dans un YAML et dans le checkpoint (types natifs, relisibles avec `weights_only=True`). Configuration neuve sans la clé : `default_augment()`. Job enregistré sans la clé (avant cette version) : `legacy_augment()`, miroirs horizontal et vertical à 50 %, facteur 1. Ce n'est pas le comportement d'avant à l'identique : les miroirs sont tirés exemple par exemple (et non plus par lot), et les lots sont tirés sans remise, époque par époque (une époque = la banque). La suite exacte des lots diffère donc de l'ancien code, mais pas la nature des transformations. Sur un jeu de tuiles, chaque tuile est gardée une fois dans la banque, même au-delà de `n_patches`. YAML en ligne de commande sans la clé : à la reprise d'un checkpoint existant, il garde l'augmentation de ce checkpoint (`legacy_augment()` pour un checkpoint antérieur) ; sans checkpoint, run neuf avec `default_augment()` (quarts de tour compris). Une clé `augment` explicite prime toujours. Le contrôle de reprise ne compare pas ce champ : une reprise avec une autre augmentation n'est pas refusée et s'applique aux pas suivants.
 - Format : `{"factor": 1 à 100, "<technique>": {"on": bool, "p": 0 à 1, "strength": nombre}}`. Une clé inconnue, un type ou une valeur hors bornes lève `ConfigError` avec le nom du champ.
-- Techniques, dans l'ordre d'application (probabilité par défaut 0,5 pour toutes) :
+- Techniques, dans l'ordre d'application (probabilité par défaut 0,5 pour toutes ; chaque étape de couleur est écrêtée dans [0, 1]) :
 
 | Technique | Défaut | Force (bornes) | Effet |
 | :- | :- | :- | :- |
 | `hflip`, `vflip` | activées | sans force | miroirs, exacts |
-| `rot90` | activée | sans force | quart de tour de 90°, 180° ou 270°, exact |
-| `rotate` | désactivée | 15° (0 à 180) | rotation libre, coins remplis par réflexion |
+| `rot90` | activée | sans force | quart de tour de 90°, 180° ou 270°, exact ; sur un lot non carré, demi-tour seulement |
+| `rotate` | désactivée | 15° (0 à 180) | rotation libre, coins remplis par réflexion, rapport d'aspect corrigé sur un lot non carré |
 | `crop_resize` | désactivée | 0,2 (0 à 0,5) | fraction retirée, puis zoom |
 | `brightness`, `contrast` | désactivées | 0,2 (0 à 1) | variation relative |
 | `saturation` | désactivée | 0,2 (0 à 1) | RGB seulement |
@@ -244,17 +244,17 @@ Complète les §§ 3, 6, 9 et 10 pour le jeu fourni par Viveris. Les choix suive
 | `blur` | désactivée | 1,0 (0 à 3) | flou gaussien, écart-type en px |
 | `noise` | désactivée | 2,0 (0 à 25) | bruit gaussien, écart-type en niveaux 8 bits |
 
-- Pas de case « recadrage aléatoire » : sur une tuile de 64 px, elle ne change rien, et la banque de patchs fait déjà ce travail sur les grandes images. Bruit et flou restent désactivés : ils déplacent le compromis débit / distorsion, et le modèle apprendrait à coder un bruit absent du test.
-- Époque : `factor` fixe l'époque. Une époque compte `n_images × factor` exemples, tirés par une permutation de la graine et de l'époque, sans remise. Exemple : 8 000 patchs et un facteur de 4 donnent 32 000 exemples par époque. Le nombre de pas ne change pas : un facteur plus haut donne moins d'époques pour le même nombre de pas. Le journal écrit au démarrage « Époque : N images x F = E exemples ; S pas x B = V exemples vus, soit X époque(s) » (`epoch_summary`), et chaque ligne d'entraînement porte son numéro d'époque.
-- Application : à chaque pas, sur le lot d'entraînement seulement (`loop.train`). La validation, le test et les fichiers ne sont jamais touchés. Les tirages viennent d'un générateur dérivé de (graine, pas) : une reprise rejoue les mêmes lots et les mêmes transformations. La boucle n'ajoute plus aucun retournement elle-même : les miroirs passent tous par `augment`, sans doublon.
+- Pas de recadrage aléatoire seul : sur une tuile de 64 px il ne change rien, et la banque de patchs fait déjà ce travail sur les grandes images. La technique « Recadrage et zoom » existe mais reste désactivée par défaut. Bruit et flou restent désactivés : ils déplacent le compromis débit / distorsion, et le modèle apprendrait à coder un bruit absent du test.
+- Époque : `factor` fixe l'époque. Le facteur ne règle que la longueur d'une époque : elle compte `taille de la banque × factor` exemples, tirés par une permutation de la graine et de l'époque, sans remise. Exemple : 8 000 patchs et un facteur de 4 donnent 32 000 exemples par époque. La durée de l'entraînement reste fixée par le nombre de pas : un facteur plus haut donne moins d'époques pour le même nombre de pas. La taille de banque affichée vient de `augment.bank_size(n_images, n_patches, tile_split)` : `n_images` si toutes les images tiennent dans un patch, sinon `n_patches` (l'interface le déduit du crop du split, la boucle le vérifie sur les images). Le journal écrit au démarrage « Une époque = B patchs x F = E exemples ; l'entraînement reste de S pas x L = V exemples (X époque(s)), quel que soit le facteur » (`epoch_summary`) et avertit si la banque réelle diffère de celle annoncée (jeu mixte, images illisibles, plafond mémoire). Chaque ligne d'entraînement porte son numéro d'époque.
+- Application : à chaque pas, sur le lot d'entraînement seulement (`loop.train`). La validation, le test et les fichiers ne sont jamais touchés. Les lots sont tirés sans remise, époque par époque (`loop.sample_batch`, `augment.batch_indices`) ; les transformations tirent un paramètre par exemple et par technique, à partir d'un générateur dérivé de (graine, pas). Une reprise rejoue les mêmes lots et les mêmes transformations. La boucle n'ajoute plus aucun retournement elle-même : les miroirs passent tous par `augment`, sans doublon.
 - Interface (onglet 1, accordéon « Augmentation des données », fermé par défaut) : case, probabilité et force par technique, facteur à côté de la phrase d'époque, et bouton **Aperçu** (8 morceaux du jeu choisi, transformés comme à l'entraînement avec la graine du formulaire, `augment.preview`). Saturation, teinte et gamma sont masquées dans le mode qui ne les utilise pas.
-- `duplicate_config` ne recopie pas `augment` : le formulaire garde ses valeurs courantes (écart connu, à corriger).
+- `duplicate_config` recopie `augment` (`legacy_augment()` pour un job enregistré sans la clé) : le formulaire reçoit ces valeurs.
 
 ### 15.4 Test et preuve (`codecs/entetes.py`, `bench.py`, `proof.py`)
 
 - Chaque mesure donne deux débits : `bpp` (fichier complet, inchangé) et `bpp_hors_entete` (nouvelle colonne du CSV). Pour les classiques, `entetes.py` compte les octets de données : JPEG (ce qui suit chaque SOS), JPEG 2000 (ce qui suit chaque SOD), WebP (bloc VP8 ou VP8L sans son en-tête de trame), BPG (données HEVC).
-- Pour les codecs appris, le flux commence par un en-tête de 9 octets (signature, version, dimensions, canaux) ; l'hyperprior ajoute 4 octets de longueur devant z. Le hors en-tête retire ces octets, le fichier complet les garde.
-- Anciens CSV sans la colonne, ou campagne dont une ligne ne l'a pas : `bench.rate_column` prend `bpp` pour toute la campagne, sans jamais mélanger. La preuve l'écrit (« fichier complet (repli) »). Les anciens CSV restent rechargeables.
+- Pour les codecs appris, le flux commence par un en-tête de 9 octets (signature, version, dimensions, canaux) ; l'hyperprior ajoute 4 octets de longueur devant z. Le hors en-tête retire ces octets, le fichier complet les garde. `payload_bits` (contrat d'un codec, exemple de l'aide) porte cette taille. Le test `test_entete_bpg_vrai_fichier` (`tests/test_entetes.py`) fait un aller-retour réel avec `bpgenc`, sauté si l'exécutable manque : à valider dans l'image CI.
+- Anciens CSV sans la colonne, ou campagne dont une ligne ne l'a pas : `bench.rate_column` prend `bpp` pour toute la campagne, sans jamais mélanger. La colonne « débit utilisé » l'écrit : « repli sur le fichier complet : <codecs> sans mesure hors en-tête » (`bench.rate_note`), ou « campagne sans la colonne hors en-tête » pour un ancien CSV. Les anciens CSV restent rechargeables.
 - BD-rate et gains de la preuve se calculent sur le débit hors en-tête ; la colonne « débit utilisé » le nomme. Le tableau de la preuve montre côte à côte « bpp à 28 dB, hors en-tête » et « bpp à 28 dB, fichier complet ».
 - Mesures de référence du spike (10 tuiles de test, à 30 dB) :
   - en-tête JPEG de 625 octets (tables standard) ou 303 octets (tables optimisées, `optimize=True`, celles de la plateforme) ;
@@ -263,11 +263,11 @@ Complète les §§ 3, 6, 9 et 10 pour le jeu fourni par Viveris. Les choix suive
   - tuiles compressées une à une : le débit dépasse celui de la même matière en mosaïque de 24 tuiles d'un facteur 2,6 pour JPEG, 1,5 pour JPEG 2000 et 1,2 pour BPG.
 - Jeu par défaut de la preuve : `viveris-test` s'il est installé (`proof.pick_datasets`), sinon le comportement d'avant (jeu lunaire du mode, puis Kodak). Le menu « Jeux de la preuve » est à choix multiple, à côté du bouton « Preuve de compression » ; Kodak, Curiosity et les autres restent proposés.
 - `proof_images` : pour `viveris-test`, la première tuile de chaque source, réparties régulièrement, soit 52 images (une par source). Les autres jeux gardent leurs premières images (`PROOF_MAX_IMAGES`, 8).
-- JPEG 2000 sur une campagne de moins de 256 × 256 px : débits cibles hors en-tête (`J2K_SMALL_BPP` : 0,03 à 1,5 bpp en gris, 0,2 à 5 bpp en RGB). `Jpeg2000.options` ajoute au débit cible celui de l'en-tête, mesuré par un premier codage.
+- JPEG 2000 quand aucune image de la campagne n'atteint 256 × 256 px : débits cibles hors en-tête (`J2K_SMALL_BPP` : 0,03 à 1,5 bpp en gris, 0,2 à 5 bpp en RGB). `Jpeg2000.prepare` (que `options` appelle) ajoute au débit cible celui de l'en-tête, mesuré par un premier codage, sur chaque image de moins de 256 × 256 px ; le niveau s'affiche « ≈ X bpp hors en-tête » (`Result.level_label`, valeur du niveau inchangée). Au-delà, rien ne change.
 - Un split de mode `tous` convient aux deux modes : `proof.split_modes` et `pick_datasets` ne filtrent rien à tort.
 - MS-SSIM sous 176 px : le BD-rate MS-SSIM est refusé avec la raison « MS-SSIM indisponible (images de moins de 176 px de côté) », sans erreur.
 
 ### 15.5 Points ouverts
 
 - Le plancher par défaut de la preuve reste 28 dB : il n'a pas été recalé pour les tuiles de 64 px (mesures de référence à 30 dB). Toute modification se note dans le compte rendu, comme au § 14.
-- `duplicate_config` ne recopie pas l'augmentation (§ 15.3).
+- `augment` n'entre pas dans `RESUME_KEYS` : une reprise avec un autre réglage n'est pas refusée (§ 15.3).

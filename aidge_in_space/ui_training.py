@@ -945,7 +945,7 @@ def _num(field, v):
 
     @throws ValueError si la valeur est vide ou n'est pas un nombre.
     """
-    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
         raise ValueError(f"{field} : un nombre est attendu.")
     return int(v) if float(v) == int(v) else v
 
@@ -1597,6 +1597,8 @@ def build_tabs(store=None, tabs=None):
                         t_epoch = gr.Markdown(epoch_text(count0, aug.DEFAULT_FACTOR, first["steps"],
                                                          first["batch_size"], first["n_patches"]))
                     t_count = gr.State(count0)
+                    # Dans un gr.Tab, comme tout composant : un enfant direct de gr.Tabs décale les onglets suivants.
+                    s_forced = gr.State(bool(limit0))
                     aug_inputs, aug_groups = [], []
                     for tech, d in ((t, aug.default_augment()[t.key]) for t in aug.TECHNIQUES):
                         with gr.Group(visible="gris" in tech.modes) as group:
@@ -1728,7 +1730,6 @@ def build_tabs(store=None, tabs=None):
             return "Estimation indisponible pour ces réglages."
 
     # Un split qui borne les morceaux (tuiles de 64 px) règle le champ, y compris après un préréglage.
-    s_forced = gr.State(bool(limit0))
     crop_args = (fit_crop, [t_split, t_dataset, t_preset, t_crop, s_forced], [t_crop, s_forced])
     t_preset.input(on_preset, t_preset, form[1:]).then(*crop_args, show_progress="hidden")
     t_split.change(*crop_args, show_progress="hidden")

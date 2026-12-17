@@ -43,6 +43,15 @@ LOCAL_EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
 
 ## Itérations maximales de la boucle d'appel d'outils de l'agent.
 MAX_TOOL_ITERATIONS = 4
+## Itérations maximales quand l'agent a aussi les outils MCP de la plateforme : platform_tools, list_options, action,
+## suivi, une reprise après erreur, puis la réponse.
+MCP_MAX_TOOL_ITERATIONS = 6
+## Attente maximale (s) de la connexion au serveur MCP de l'interface (même machine).
+MCP_CONNECT_TIMEOUT_S = 10
+## Attente maximale (s) d'un outil MCP : benchmark et check_backends durent plusieurs minutes.
+MCP_CALL_TIMEOUT_S = 600
+## Caractères au plus d'un résultat MCP rendu au LLM (~2K tokens ; list_options en fait ~2 700 avec peu de modèles).
+MCP_RESULT_MAX_CHARS = 8000
 ## Attente maximale (s) d'un créneau Voyage pendant une question : au-delà, repli local plutôt que faire attendre.
 QUERY_MAX_WAIT_S = 3.0
 

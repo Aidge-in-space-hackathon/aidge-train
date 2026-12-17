@@ -7,6 +7,10 @@ avec leurs sources sous chaque réponse.
 Garde-fou : l'assistant dépense des quotas d'API gratuits. Il est désactivé (et aucune route n'est créée) dès que
 l'interface est joignable depuis une autre machine, sauf si AIDGE_ASSISTANT_TRUSTED_AUTH=1 atteste qu'une
 authentification la protège. Il l'est aussi sans LITELLM_MASTER_KEY.
+
+Plateforme : quand l'interface lance son serveur MCP (par défaut, voir ui_mcp.status()), l'assistant en est client et
+peut tester un modèle, mesurer, lancer et suivre un entraînement ou une optimisation (rag/mcp_tools.py). Sinon il ne lit
+que la documentation.
 """
 import ipaddress
 import os
@@ -45,6 +49,17 @@ _ingest_started = False
 _ingest_lock = threading.Lock()
 ## Vrai une fois le préchargement lancé par ce processus (start_warm()).
 _warm_started = False
+## Adresse du serveur MCP de l'interface, ou None s'il n'est pas lancé (use_mcp()).
+_mcp_url = None
+
+
+def use_mcp(url):
+    """! @brief Branche l'assistant sur le serveur MCP de l'interface (à appeler avant mount()).
+
+    @param url  Adresse (ui_mcp.local_url()), ou None : assistant documentaire seul.
+    """
+    global _mcp_url
+    _mcp_url = url
 
 
 def _is_loopback(host):
@@ -69,19 +84,29 @@ def in_docker():
     return Path("/.dockerenv").exists()
 
 
-def status(host=None, docker=None):
-    """! @brief L'assistant peut-il être activé ?
+def exposed_locally_only(host=None, docker=None):
+    """! @brief L'interface n'est-elle joignable que depuis cette machine ?
 
     Dans Docker, l'exposition dépend de l'adresse de l'hôte qui publie le port (AIDGE_UI_BIND), pas de l'adresse
     d'écoute du conteneur (0.0.0.0).
     @param host    Adresse d'écoute de l'interface ; None : AIDGE_UI_HOST, sinon 127.0.0.1.
     @param docker  Force la détection de Docker (tests) ; None : in_docker().
-    @return (activé, message à afficher si désactivé).
+    @return bool.
     """
     docker = in_docker() if docker is None else docker
     exposed_on = (os.environ.get("AIDGE_UI_BIND") or "127.0.0.1") if docker \
         else (host or os.environ.get("AIDGE_UI_HOST") or "127.0.0.1")
-    if not _is_loopback(exposed_on) and os.environ.get("AIDGE_ASSISTANT_TRUSTED_AUTH") != "1":
+    return _is_loopback(exposed_on)
+
+
+def status(host=None, docker=None):
+    """! @brief L'assistant peut-il être activé ?
+
+    @param host    Adresse d'écoute de l'interface ; None : AIDGE_UI_HOST, sinon 127.0.0.1.
+    @param docker  Force la détection de Docker (tests) ; None : in_docker().
+    @return (activé, message à afficher si désactivé).
+    """
+    if not exposed_locally_only(host, docker) and os.environ.get("AIDGE_ASSISTANT_TRUSTED_AUTH") != "1":
         return False, ("Assistant désactivé : l'interface est exposée sur le réseau sans authentification devant. "
                        "Il consomme des quotas d'API : placez une authentification devant, puis définissez "
                        "AIDGE_ASSISTANT_TRUSTED_AUTH=1.")
@@ -147,6 +172,27 @@ def index_message():
     if not manifest:
         return "Index en construction (premier lancement : quelques minutes)."
     return f"{manifest.get('chunks', '?')} passages indexés ({', '.join(manifest.get('backends', {}))})."
+
+
+def panel_message():
+    """! @brief En-tête du panneau : état de l'index, et accès à la plateforme s'il est actif.
+
+    @return Markdown court.
+    """
+    return index_message() + (" Outils de la plateforme actifs (MCP)." if _mcp_url else "")
+
+
+def tool_message(name):
+    """! @brief Ce que fait l'assistant pendant un appel d'outil (ceux de la plateforme durent parfois des minutes).
+
+    @param name  Nom de l'outil.
+    @return Markdown court.
+    """
+    if name == "search_docs":
+        return "_Recherche dans la documentation…_"
+    if name == "platform_tools":
+        return "_Connexion à la plateforme…_"
+    return f"_Plateforme :_ `{name}` _en cours…_"
 
 
 def start_ingest():
@@ -229,7 +275,8 @@ def respond(message, history):
     yield "", list(history)
     try:
         from rag.agent import Agent, cited
-        agent = Agent()
+        from rag.mcp_tools import agent_options
+        agent = Agent(**agent_options(_mcp_url))
     except Exception as e:                                       # dépendances absentes, clé manquante
         history[-1] = {"role": "assistant", "content": f"Assistant indisponible : {e}"}
         yield "", history
@@ -239,9 +286,10 @@ def respond(message, history):
         if event.kind == "text":
             answer += event.data
             history[-1] = {"role": "assistant", "content": answer}
-        elif event.kind == "tool" and not answer:
+        elif event.kind == "tool":
             searching = True
-            history[-1] = {"role": "assistant", "content": "_Recherche dans la documentation…_"}
+            answer = answer.rstrip() + "\n\n" if answer.strip() else ""    # la suite ne se colle pas au texte déjà dit
+            history[-1] = {"role": "assistant", "content": answer + tool_message(event.data["name"])}
         elif event.kind == "error":
             answer = (answer + "\n\n" if answer else "") + f"⚠️ {event.data}"
             history[-1] = {"role": "assistant", "content": answer}
@@ -269,13 +317,13 @@ def mount(host=None):
         else:
             start_ingest()
             start_warm()
-            note = gr.Markdown(index_message(), elem_classes="chat-status")
+            note = gr.Markdown(panel_message(), elem_classes="chat-status")
             chat = gr.Chatbot(height=380, show_label=False, buttons=["copy"],
                               placeholder="Posez une question : « Comment fonctionne la GDN ? »")
             msg = gr.Textbox(placeholder="Votre question…", show_label=False, lines=1, max_lines=4,
                              submit_btn=True)
             msg.submit(respond, [msg, chat], [msg, chat], concurrency_limit=4, api_visibility="private")
-            msg.submit(index_message, None, note, queue=False, api_visibility="private")
+            msg.submit(panel_message, None, note, queue=False, api_visibility="private")
     fab = gr.Button("💬", elem_id="chat-fab", variant="primary")
     fab.click(fn=None, js=TOGGLE_JS)
     return fab, panel
