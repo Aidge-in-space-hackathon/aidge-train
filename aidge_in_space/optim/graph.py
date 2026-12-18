@@ -25,14 +25,28 @@ _REPORT_LINE = re.compile(r"- \[(\S+)\] (\S+) x(\d+)")
 _REPORT_STATES = {"ok": "ok", "?": "inconnu"}
 
 
+def is_finetuned(ck):
+    """! @brief Vrai pour un checkpoint de fine-tuning bmshj2018 (clé @c cfg.base), faux pour un Ballé 2017 (fonction pure).
+
+    @param ck  Checkpoint lu.
+    """
+    cfg = ck.get("cfg") if isinstance(ck, dict) else None
+    return isinstance(cfg, dict) and "base" in cfg
+
+
 def load_model(checkpoint):
-    """! @brief Charge un modèle Ballé 2017 depuis un checkpoint.
+    """! @brief Charge un modèle depuis un checkpoint : fine-tuning bmshj2018 (cfg et pruned lus) ou Ballé 2017 ancien.
 
     @param checkpoint  Chemin du checkpoint.
     @return Couple (modèle en évaluation, checkpoint lu).
     @throws Exception si le fichier est absent ou incompatible.
     """
     ck = torch.load(checkpoint, map_location="cpu")
+    if is_finetuned(ck):
+        from ..training.adapt import model_from_checkpoint, purge_caches
+        model = model_from_checkpoint(ck)
+        purge_caches(model)
+        return model, ck
     cfg = ck["cfg"]
     model = Balle2017(cfg["in_ch"], cfg["N"], cfg.get("gdn_last", True))
     model.load_state_dict(ck["state_dict"])
@@ -40,12 +54,39 @@ def load_model(checkpoint):
 
 
 def conv_names(encoder):
-    """! @brief Noms des convolutions de l'encodeur, dans l'ordre : ce que la recette mixte quantifie.
+    """! @brief Noms des convolutions de l'ancien encodeur Ballé 2017 (enfants @c conv*). Vide pour un bmshj2018.
 
     @param encoder  Encodeur gelé.
     @return Liste des noms (conv1, conv2, conv3).
     """
     return [name for name, _ in encoder.named_children() if name.startswith("conv")]
+
+
+def conv_modules(encoder):
+    """! @brief Convolutions de l'encodeur que la recette mixte quantifie, dans l'ordre, repérées par type.
+
+    Ancien Ballé 2017 : enfants @c conv*. Fine-tuné bmshj2018 : enfants Conv2d de g_a (Sequential, indices 0, 2, 4, 6) de
+    noyau supérieur à 1 ; les convolutions 1x1 appartiennent aux GDN gelées, qui restent en flottant.
+    @param encoder  Encodeur gelé.
+    @return Liste de couples (nom du nœud, module). Le nom sert de préfixe aux nœuds du segment : @c conv0, @c conv2, ...
+    """
+    legacy = conv_names(encoder)
+    if legacy:
+        return [(name, getattr(encoder, name)) for name in legacy]
+    return [(f"conv{n}", m) for n, m in encoder.named_children()
+            if isinstance(m, torch.nn.Conv2d) and max(m.kernel_size) > 1]
+
+
+def conv_nodes(graph):
+    """! @brief Nœuds de convolution à noyau supérieur à 1 du graphe importé, dans l'ordre d'exécution.
+
+    @param graph  GraphView compilé (les convolutions 1x1 sont celles des GDN).
+    @return Liste de nœuds.
+    """
+    scheduler = aidge_core.SequentialScheduler(graph)
+    scheduler.generate_scheduling()
+    return [n for n in scheduler.get_sequential_static_scheduling() if "Conv" in n.type()
+            and np.array(n.get_parents()[1].get_operator().get_output(0)).shape[-1] > 1]
 
 
 def import_graph(onnx_path, shape):

@@ -134,17 +134,19 @@ Returns:
 Quelques secondes. Seul le premier checkpoint est analysé.
 
 Args:
-    checkpoints: Checkpoints à optimiser (list_options, optim.checkpoints).
+    checkpoints: Checkpoints à optimiser (list_options, optim.checkpoints : fine-tunés, élagués, puis anciens Ballé 2017).
     tile: Côté des tuiles traitées, en pixels : 32, 64 (par défaut), 128 ou 256 ; plus petit = moins de mémoire.
-    recipes: Recettes parmi mixte, fp32, int8 ; absent : mixte (convolutions en entiers, GDN en flottant).
-    clipping: Écrêtage de la calibration : MAX (par défaut), MSE ou KL.
-    per_channel: Vrai : une échelle de quantification par filtre au lieu d'une par couche (faux par défaut).
+    recipes: Recettes parmi mixte, mixte4 (INT4 simulé), fp32 ; absent : mixte (convolutions en entiers 8 bits, GDN en flottant). int8 est retirée.
+    clipping: Écrêtage de la calibration : MSE (par défaut), MAX ou KL.
+    per_channel: Vrai (par défaut) : une échelle de quantification par filtre au lieu d'une par couche.
     n_calibration: Nombre de tuiles de calibration, de 1 à 512 (32 par défaut).
     calibration_set: Jeu de calibration (list_options, optim.calibration_sets) ; facultatif pour l'analyse.
     n_images: Nombre d'images Kodak d'évaluation, de 1 à 24 (24 par défaut).
+    ddr_budget_mb: Budget DDR de l'estimation instantanée, en Mo (256 par défaut).
+    bram_kib: BRAM de l'estimation instantanée, en Kio (615 par défaut).
 
 Returns:
-    JSON : rapport Markdown (mémoire par recette face à celle du FPGA, opérateurs pris en charge).
+    JSON : rapport Markdown (mémoire par recette face à celle du FPGA, opérateurs pris en charge) et estimation des poids et du pic par recette.
 """,
     "launch_optim": """Met dans la file un job d'optimisation Aidge par checkpoint (quantification, mesures, code C pour LoCod).
 
@@ -152,12 +154,12 @@ Chaque job dure plusieurs minutes, en arrière-plan sur le serveur : suivre avec
 
 Args:
     name: Nom de la série, qui regroupe les λ en une courbe (ex. lune-mixte-n64), 60 caractères au plus.
-    checkpoints: Checkpoints à optimiser (list_options, optim.checkpoints) : un job chacun.
+    checkpoints: Checkpoints à optimiser (list_options, optim.checkpoints : fine-tunés, élagués, anciens) : un job chacun.
     calibration_set: Jeu de calibration (list_options, optim.calibration_sets), proche des images du rover.
-    recipes: Recettes parmi mixte, fp32, int8 ; absent : mixte. fp32 est toujours calculée comme référence.
+    recipes: Recettes parmi mixte, mixte4 (INT4 simulé), fp32 ; absent : mixte. fp32 est toujours calculée comme référence. int8 est retirée.
     tile: Côté des tuiles traitées, en pixels : 32, 64 (par défaut), 128 ou 256.
-    clipping: Écrêtage de la calibration : MAX (par défaut), MSE ou KL.
-    per_channel: Vrai : une échelle de quantification par filtre (faux par défaut).
+    clipping: Écrêtage de la calibration : MSE (par défaut), MAX ou KL.
+    per_channel: Vrai (par défaut) : une échelle de quantification par filtre.
     n_calibration: Nombre de tuiles de calibration, de 1 à 512 (32 par défaut).
     n_images: Nombre d'images Kodak d'évaluation, de 1 à 24 (24 par défaut).
     export: Vrai (par défaut) : générer le code C (export C++ et fichier pour LoCod).
@@ -311,10 +313,15 @@ def _measure_options():
 def _optim_options():
     """! @brief Valeurs permises des outils d'optimisation Aidge, lues à l'appel (clé @c optim de list_options).
 
-    @return Dictionnaire : @c checkpoints, @c calibration_sets, @c recipes, @c default_recipe, @c tiles, @c clippings.
+    @return Dictionnaire : @c checkpoints (chemin, libellé, série, type : fine-tunés, élagués, puis anciens),
+            @c calibration_sets, @c recipes (fp32, mixte, mixte4), @c default_recipe, @c tiles, @c clippings,
+            @c prune_targets, @c default_ddr_budget_mb, @c default_bram_kib.
     """
     return {
-        "checkpoints": [{"checkpoint": s["checkpoint"], "label": s["label"]} for s in ui_optim.list_sources()],
+        "checkpoints": [{"checkpoint": s["checkpoint"], "label": s["label"], "group": s["group"], "kind": s["kind"]}
+                        for s in ui_optim.list_sources()],
+        "prune_targets": ui_optim.PRUNE_TARGETS, "default_ddr_budget_mb": ui_optim.DEFAULT_DDR_BUDGET_MB,
+        "default_bram_kib": ui_optim.DEFAULT_BRAM_KIB,
         "calibration_sets": [value for _, value in ui_optim.dataset_choices()],
         "recipes": [r for _, r in ui_optim.RECIPE_CHOICES], "default_recipe": ui_optim.DEFAULT_RECIPE,
         "tiles": ui_optim.TILE_CHOICES, "clippings": [c for _, c in ui_optim.CLIPPING_CHOICES],
@@ -420,9 +427,24 @@ def check_backends(model: str, level: int = 0, size: str = DEFAULT_SIZE) -> str:
     return _json(_records(_app().check_backends(model, level, size, progress=_no_progress)))
 
 
+def _optim_recipes(recipes):
+    """! @brief Recettes de l'agent : refuse toute valeur que list_options ne propose pas (int8, retirée, comprise).
+
+    @param recipes  Recettes reçues, ou None.
+    @return Liste (vide si None).
+    @throws ValueError si une recette n'est pas proposée.
+    """
+    allowed = [r for _, r in ui_optim.RECIPE_CHOICES]
+    for r in recipes or []:
+        if r not in allowed:
+            raise ValueError(f"recette : {r!r} n'est pas une valeur proposée ({', '.join(allowed)} ; list_options, optim).")
+    return list(recipes or [])
+
+
 def analyze_optim(checkpoints: list[str], tile: int = ui_optim.DEFAULT_TILE, recipes: list[str] | None = None,
-                  clipping: str = "MAX", per_channel: bool = False, n_calibration: int = 32,
-                  calibration_set: str | None = None, n_images: int = 24) -> str:
+                  clipping: str = ui_optim.DEFAULT_CLIPPING, per_channel: bool = True, n_calibration: int = 32,
+                  calibration_set: str | None = None, n_images: int = 24,
+                  ddr_budget_mb: float = ui_optim.DEFAULT_DDR_BUDGET_MB, bram_kib: float = ui_optim.DEFAULT_BRAM_KIB) -> str:
     """! @brief Outil analyze_optim : ui_optim.analysis_config() puis ui_optim.analyze().
 
     @param checkpoints      Chemins des checkpoints ; seul le premier est analysé.
@@ -433,16 +455,22 @@ def analyze_optim(checkpoints: list[str], tile: int = ui_optim.DEFAULT_TILE, rec
     @param n_calibration    Nombre de tuiles de calibration.
     @param calibration_set  Jeu de calibration, ou None.
     @param n_images         Nombre d'images Kodak évaluées.
-    @return Texte JSON : @c rapport.
+    @param ddr_budget_mb    Budget DDR de l'estimation instantanée, en Mo.
+    @param bram_kib         BRAM de l'estimation instantanée, en Kio.
+    @return Texte JSON : @c rapport et @c estimation (poids et pic par recette face aux budgets).
     @throws ValueError si un champ est invalide ou si l'analyse échoue.
     """
+    recipes = _optim_recipes(recipes)
     cfg = ui_optim.analysis_config(checkpoints, tile, recipes, clipping, per_channel, n_calibration, calibration_set,
                                    n_images)
-    return _json({"rapport": ui_optim.analysis_markdown(ui_optim.analyze(cfg), len(checkpoints))})
+    sources = ui_optim.list_sources()
+    estimate = ui_optim.estimate_markdown("quantifier", ui_optim.source_by_branch(checkpoints[0], sources), None,
+                                          recipes or [ui_optim.DEFAULT_RECIPE], 0, ddr_budget_mb, bram_kib, tile)
+    return _json({"rapport": ui_optim.analysis_markdown(ui_optim.analyze(cfg), len(checkpoints)), "estimation": estimate})
 
 
 def launch_optim(name: str, checkpoints: list[str], calibration_set: str, recipes: list[str] | None = None,
-                 tile: int = ui_optim.DEFAULT_TILE, clipping: str = "MAX", per_channel: bool = False,
+                 tile: int = ui_optim.DEFAULT_TILE, clipping: str = ui_optim.DEFAULT_CLIPPING, per_channel: bool = True,
                  n_calibration: int = 32, n_images: int = 24, export: bool = True, compile_export: bool = True,
                  author: str | None = None, indicative: bool = False, indicative_reason: str | None = None) -> str:
     """! @brief Outil launch_optim : ui_optim.launch_jobs() sur la file par défaut.
@@ -463,7 +491,7 @@ def launch_optim(name: str, checkpoints: list[str], calibration_set: str, recipe
     @param indicative_reason  Raison affichée, ou None.
     @return Texte JSON : @c jobs.
     """
-    ids = ui_optim.launch_jobs(JobStore(), name, author, checkpoints, tile, recipes or [ui_optim.DEFAULT_RECIPE],
+    ids = ui_optim.launch_jobs(JobStore(), name, author, checkpoints, tile, _optim_recipes(recipes) or [ui_optim.DEFAULT_RECIPE],
                                clipping, per_channel, n_calibration, calibration_set, n_images, export, compile_export,
                                indicative, indicative_reason or "")
     return _json({"jobs": ids, "suivi": "outil list_optim_jobs, ou onglet 5. Optimisation Aidge de l'interface"})

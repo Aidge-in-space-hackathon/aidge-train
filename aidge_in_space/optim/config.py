@@ -13,8 +13,20 @@ import yaml
 
 from ..training.config import ConfigError
 
-## Recettes de précision : FP32 de référence, tentative INT8 sur le graphe entier, convolutions INT8 et GDN flottante.
-RECIPES = ("fp32", "int8", "mixte")
+## Recettes de précision : FP32 de référence, convolutions INT8 et GDN flottante, mêmes convolutions avec poids arrondis sur
+## 4 bits (INT4 simulé : Aidge 0.10.1 n'a pas de noyau INT4 CPU).
+RECIPES = ("fp32", "mixte", "mixte4")
+## Recette retirée de l'offre mais encore lue : la tentative INT8 sur le graphe entier (sans effet, Aidge ne quantifie pas
+## Sqrt). Un ancien job ou YAML qui la porte se relit sans erreur ; le pipeline la rend « sans_effet ».
+LEGACY_RECIPES = ("int8",)
+## Toutes les recettes acceptées à la lecture, dans l'ordre d'exécution.
+ACCEPTED_RECIPES = ("fp32", "int8", "mixte", "mixte4")
+## Libellés d'affichage des recettes.
+RECIPE_LABELS = {"fp32": "fp32", "int8": "int8 (retirée)", "mixte": "mixte", "mixte4": "mixte INT4 simulé"}
+## Bits des poids des convolutions de chaque recette.
+RECIPE_BITS = {"fp32": 32, "int8": 8, "mixte": 8, "mixte4": 4}
+## Recettes proposées par défaut à un job créé sans préciser.
+DEFAULT_RECIPES = ("fp32", "mixte")
 ## Recette proposée par défaut dans l'interface.
 DEFAULT_RECIPE = "mixte"
 ## Modes d'écrêtage de la calibration, noms de aidge_quantization.Clipping.
@@ -101,10 +113,10 @@ class PtqConfig:
 
     ## Bits des convolutions : 8 seulement, Aidge 0.10.1 n'a pas de noyau CPU Pad en int16.
     bits: int = 8
-    ## Écrêtage de la calibration, parmi CLIPPINGS.
-    clipping: str = "MAX"
-    ## Quantification des poids par canal.
-    per_channel: bool = False
+    ## Écrêtage de la calibration, parmi CLIPPINGS : MSE par défaut (spike de la vague 0 : -0,006 dB, contre -0,5 dB en MAX).
+    clipping: str = "MSE"
+    ## Quantification des poids par canal, par défaut (une échelle par filtre : -0,006 dB, contre -0,5 dB par tenseur).
+    per_channel: bool = True
     ## Nombre de tuiles de calibration.
     n_calibration: int = 32
     ## Jeu de calibration : sous-dossier de data/train.
@@ -188,8 +200,8 @@ class OptimConfig:
     source: SourceConfig = None
     ## Taille de tuile [C, H, W].
     tile: list = field(default_factory=lambda: [3, 64, 64])
-    ## Recettes demandées ; fp32 est ajoutée si elle manque, car elle sert de référence.
-    recipes: list = field(default_factory=lambda: list(RECIPES))
+    ## Recettes demandées ; fp32 est ajoutée si elle manque, car elle sert de référence (int8, retirée, se relit encore).
+    recipes: list = field(default_factory=lambda: list(DEFAULT_RECIPES))
     ## Quantification (PtqConfig).
     ptq: PtqConfig = None
     ## Évaluation (EvaluateConfig).
@@ -225,8 +237,8 @@ class OptimConfig:
         _check(isinstance(self.recipes, (list, tuple)) and len(self.recipes) > 0, "recipes",
                f"liste non vide parmi {', '.join(RECIPES)} attendue", self.recipes)
         for r in self.recipes:
-            _check(r in RECIPES, "recipes", f"parmi {', '.join(RECIPES)} attendu", r)
-        self.recipes = [r for r in RECIPES if r == "fp32" or r in self.recipes]
+            _check(r in ACCEPTED_RECIPES, "recipes", f"parmi {', '.join(RECIPES)} attendu", r)
+        self.recipes = [r for r in ACCEPTED_RECIPES if r == "fp32" or r in self.recipes]
 
     @classmethod
     def from_dict(cls, d: dict) -> "OptimConfig":

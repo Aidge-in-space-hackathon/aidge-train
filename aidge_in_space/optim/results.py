@@ -91,6 +91,36 @@ def read_reports(optim_dir=None):
     return reports
 
 
+## Bits des poids par recette, pour un rapport qui ne les donne pas (ancien format).
+DEFAULT_BITS = {"fp32": 32, "int8": 8, "mixte": 8, "mixte4": 4}
+
+
+def report_lineage(report):
+    """! @brief Lignée d'un rapport : liste des parents jusqu'au pré-entraîné ; vide pour un ancien rapport (fonction pure)."""
+    value = (report or {}).get("lineage")
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def report_bits(report):
+    """! @brief Bits des poids de chaque recette d'un rapport ; les anciens rapports prennent DEFAULT_BITS (fonction pure)."""
+    bits = dict(DEFAULT_BITS)
+    given = (report or {}).get("bits")
+    if isinstance(given, dict):
+        bits.update({k: v for k, v in given.items() if isinstance(v, int)})
+    return {r: bits.get(r) for r in (report or {}).get("variants", {})}
+
+
+def report_sizes(report, recipe=None):
+    """! @brief Tailles mesurées d'un rapport (clé @c sizes) ; {} pour un ancien rapport (fonction pure).
+
+    @param recipe  Si donnée, les tailles de cette recette seule ({} si absentes).
+    """
+    sizes = (report or {}).get("sizes")
+    if not isinstance(sizes, dict):
+        return {}
+    return dict(sizes.get(recipe) or {}) if recipe is not None else dict(sizes)
+
+
 def series_key(report, recipe):
     """! @brief Clé de regroupement d'une variante en courbe : nom du job, architecture, recette, tuile (fonction pure).
 
