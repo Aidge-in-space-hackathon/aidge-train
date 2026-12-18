@@ -12,7 +12,7 @@ numba==0.68.1
 pandas>=3.1.2
 pyyaml>=6.0.4
 # Téléchargement du jeu privé Viveris (aidge_in_space/viveris.py), avec la variable d'environnement HF_TOKEN
-huggingface_hub>=1.33.0
+huggingface_hub>=2.7.0
 
 # Images et figures (Pillow inclut JPEG 2000 via OpenJPEG)
 # gradio 6.31 exige pillow<13 : à relever quand gradio l'accepte
