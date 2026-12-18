@@ -17,15 +17,24 @@ from .tiling import decode_tiles, encode_tiles, pad_to_tiles
 BD_RATE_MIN_LEVELS = 4
 
 
-def fidelity(reference, candidate):
+def _centered(arrays, medians):
+    """! @brief Latents moins la médiane de chaque canal (axe 1), mis à plat ; sans médiane, simplement mis à plat."""
+    if medians is None:
+        return np.concatenate([np.ravel(a) for a in arrays])
+    m = np.asarray(medians, dtype=np.float64).reshape(1, -1, 1, 1)
+    return np.concatenate([np.ravel(np.asarray(a) - m) for a in arrays])
+
+
+def fidelity(reference, candidate, medians=None):
     """! @brief Fidélité de latents face à une référence, après arrondi (fonction pure).
 
-    @param reference  Liste de tableaux de latents de référence.
+    Les symboles que reçoit le codeur arithmétique sont round(y - médiane) : passer @p medians les compte comme lui.
+    @param reference  Liste de tableaux de latents de référence (1 x M x h x w).
     @param candidate  Liste de tableaux de latents à comparer, mêmes formes.
+    @param medians    Médianes par canal du modèle d'entropie (M valeurs), ou None pour arrondir y seul (anciens rapports).
     @return Dictionnaire de la clé @c fidelity de report.json.
     """
-    ref = np.concatenate([np.ravel(a) for a in reference])
-    cand = np.concatenate([np.ravel(a) for a in candidate])
+    ref, cand = _centered(reference, medians), _centered(candidate, medians)
     r, c = np.round(ref), np.round(cand)
     nonzero = r != 0
     return {"symbols_identical_pct": round(float(np.mean(r == c)) * 100, 3),
@@ -36,9 +45,12 @@ def fidelity(reference, candidate):
             "n_tiles": len(reference)}
 
 
-def symbols_identical_pct(reference, candidate):
-    """! @brief Pourcentage de symboles arrondis identiques entre deux tableaux (fonction pure)."""
-    return float(np.mean(np.round(reference) == np.round(candidate))) * 100
+def symbols_identical_pct(reference, candidate, medians=None):
+    """! @brief Pourcentage de symboles arrondis identiques entre deux tableaux 1 x M x h x w (fonction pure).
+
+    @param medians  Médianes par canal à retirer avant l'arrondi, ou None.
+    """
+    return float(np.mean(np.round(_centered([reference], medians)) == np.round(_centered([candidate], medians)))) * 100
 
 
 def rd_image(model, encode, img, mode, tile):

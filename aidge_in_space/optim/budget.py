@@ -1,7 +1,13 @@
 """! @brief Budget mémoire analytique de l'encodeur embarqué, depuis l'architecture seule (sans torch ni Aidge).
 
-Même méthode que `scripts/spike_finetune/memoire.py` : exécution couche par couche, pic d'activations = entrée + sortie
-de la couche la plus lourde, en FP32 puis en INT8. Contrat : docs/conception_finetuning.md (§ 11.1).
+Exécution couche par couche : le pic d'activations est celui de la couche la plus lourde. Une convolution garde son
+entrée et sa sortie ; une GDN gelée garde TROIS tampons FP32 vivants (x, x², norme). Les activations restent en FP32
+autour de la GDN, même dans les recettes entières (mixte INT8, mixte INT4) : le pic est donc le même pour toutes les
+recettes. Mesuré par Aidge en tuile 64 : N128 1 536 Kio, N64 768 Kio.
+
+CORRECTION : la première version annonçait 1 024 et 512 Kio en FP32, et 256 et 128 Kio en INT8. C'était faux : elle
+ne comptait que deux tampons pour la GDN et supposait des activations en octets. Les tailles de poids, elles, étaient
+exactes. Contrat : docs/conception_finetuning.md (§ 11.1).
 """
 from ..training.config import ConfigError
 from .config import DEFAULT_BRAM_KIB, DEFAULT_DDR_BUDGET_MB
@@ -16,6 +22,8 @@ BASES = ("factorized", "hyperprior")
 REFERENCE_VARIANTS = (("factorized", 1, 128), ("factorized", 1, 96), ("factorized", 1, 64), ("hyperprior", 1, 128))
 ## Octets par Kio et par Mio.
 KIB, MIB = 1024, 1024 * 1024
+## Tampons FP32 vivants en même temps pendant une GDN : x, x² et la norme.
+GDN_BUFFERS = 3
 
 
 def check_budgets(ddr_budget_mb, bram_kib):
@@ -75,8 +83,24 @@ def weight_counts(L):
     return total, conv
 
 
+def weights_int4(L, first_conv_bits=8):
+    """! @brief Octets des poids de la recette mixte INT4 : convolutions rangées 2 par octet, biais INT32, GDN FP32.
+
+    @param L                Résultat de layers().
+    @param first_conv_bits  Bits de la première convolution (8 dans la recette ; 4 pour compter comme le spike : 897 Kio).
+    @return Nombre d'octets.
+    """
+    total, conv = weight_counts(L)
+    first = next(ci * co * k * k for _n, ci, co, k, _s in L if k > 0)
+    rest = conv - first
+    first_bytes = first if first_conv_bits == 8 else -(-first // 2)
+    return first_bytes + -(-rest // 2) + (total - conv) * 4
+
+
 def peak_activations(L, h, w):
-    """! @brief Pic d'activations (en valeurs) d'une image h×w : entrée + sortie de la couche la plus lourde.
+    """! @brief Pic d'activations (en valeurs) d'une image h×w : couche la plus lourde.
+
+    Convolution : entrée + sortie ; GDN : GDN_BUFFERS tampons de la taille de sa sortie.
 
     @param L  Résultat de layers().
     @param h  Hauteur.
@@ -87,36 +111,40 @@ def peak_activations(L, h, w):
     for _n, ci, co, k, s in L:
         ins = ci * h * w
         h, w = (h * s, w * s) if k < 0 else (-(-h // s), -(-w // s))
-        worst = max(worst, ins + co * h * w)
+        worst = max(worst, GDN_BUFFERS * co * h * w if k == 0 else ins + co * h * w)
     return worst
 
 
 def variant_budget(base, in_ch, N, M=192, ddr_budget_mb=DEFAULT_DDR_BUDGET_MB, bram_kib=DEFAULT_BRAM_KIB):
     """! @brief Budget mémoire d'une variante, avec les drapeaux de dépassement.
 
-    Tailles en octets. Une mémoire « DDR » dépasse si poids + pic d'activations FP32 > budget ; la « BRAM » est dépassée
-    si le pic d'activations INT8 > budget (les poids vivent en DDR).
+    Tailles en octets. Le pic d'activations (@c fp32) est le même pour toutes les recettes (activations FP32, voir le
+    module). La « DDR » dépasse si poids + pic > budget ; la « BRAM » si le pic > budget (les poids vivent en DDR).
     @param base           `factorized` ou `hyperprior`.
     @param in_ch          Canaux de l'image.
     @param N              Largeur.
     @param M              Canaux du latent.
     @param ddr_budget_mb  Budget DDR (Mo).
     @param bram_kib       BRAM (Kio).
-    @return Dictionnaire : @c weights_fp32, @c weights_int8, @c rows (liste, une par taille : @c name, @c fp32, @c int8,
-            @c ddr_fp32, @c ddr_int8, @c bram_int8 ; les trois derniers vrais si cela dépasse).
+    @return Dictionnaire : @c weights_fp32, @c weights_int8, @c weights_int4, @c rows (liste, une par taille : @c name,
+            @c fp32 (pic en octets), @c int8 (alias de @c fp32, nom conservé), @c ddr_fp32, @c ddr_int8, @c ddr_int4,
+            @c bram, @c bram_int8 (alias de @c bram) ; les drapeaux sont vrais si cela dépasse).
     @throws ConfigError si un argument est invalide.
     """
     ddr, bram = check_budgets(ddr_budget_mb, bram_kib)
     L = layers(in_ch, N, M, base)
     total, conv = weight_counts(L)
-    w32, w8 = total * 4, conv + (total - conv) * 4
+    w32, w8, w4 = total * 4, conv + (total - conv) * 4, weights_int4(L)
     rows = []
     sizes = [(f"tuile {t}", t, t) for t in TILES] + [(f"image {FULL_IMAGE[0]}×{FULL_IMAGE[1]}", FULL_IMAGE[1], FULL_IMAGE[0])]
     for name, h, w in sizes:
         n = peak_activations(L, h, w)
-        rows.append({"name": name, "fp32": n * 4, "int8": n, "ddr_fp32": w32 + n * 4 > ddr * MIB,
-                     "ddr_int8": w8 + n > ddr * MIB, "bram_int8": n > bram * KIB})
-    return {"base": base, "in_ch": in_ch, "N": N, "M": M, "weights_fp32": w32, "weights_int8": w8, "rows": rows}
+        peak = n * 4
+        over = peak > bram * KIB
+        rows.append({"name": name, "fp32": peak, "int8": peak, "ddr_fp32": w32 + peak > ddr * MIB,
+                     "ddr_int8": w8 + peak > ddr * MIB, "ddr_int4": w4 + peak > ddr * MIB, "bram": over, "bram_int8": over})
+    return {"base": base, "in_ch": in_ch, "N": N, "M": M, "weights_fp32": w32, "weights_int8": w8, "weights_int4": w4,
+            "rows": rows}
 
 
 def _size(n):
@@ -161,7 +189,7 @@ def budget_verdict(budgets, ddr_budget_mb=DEFAULT_DDR_BUDGET_MB, bram_kib=DEFAUL
         full = b["rows"][-1]
         label = f"N{b['N']} {'hyperprior' if b['base'] == 'hyperprior' else 'factorisé'}"
         small = [r for r in tiles if not r["bram_int8"]]
-        bram = (f"en entiers, une {small[-1]['name']} tient dans la BRAM" if small
+        bram = (f"une {small[-1]['name']} tient dans la BRAM" if small
                 else "même la plus petite tuile ne tient pas dans la BRAM")
         if not full["ddr_fp32"]:
             ddr = "l'image entière tient dans la DDR"
@@ -175,7 +203,7 @@ def budget_verdict(budgets, ddr_budget_mb=DEFAULT_DDR_BUDGET_MB, bram_kib=DEFAUL
 
 
 ## En-têtes du tableau de budget.
-TABLE_HEADERS = ["Modèle", "Poids FP32", "Poids INT8 (conv)", "Taille traitée", "Pic FP32", "Pic INT8", "DDR", "BRAM (INT8)"]
+TABLE_HEADERS = ["Modèle", "Poids FP32", "Poids INT8 (conv)", "Taille traitée", "Pic FP32", "Pic mixte", "DDR", "BRAM"]
 
 
 def budget_for_sources(checkpoints, sources, ddr_budget_mb=DEFAULT_DDR_BUDGET_MB, bram_kib=DEFAULT_BRAM_KIB):

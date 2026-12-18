@@ -80,6 +80,9 @@ def test_list_options_lit_les_valeurs_a_l_appel(demo):
     assert "jpeg" in [c["codec"] for c in options["codecs"]["gris"]]
     assert "512 x 512" in options["sizes"] and "torch" in options["backends"]
     assert options["optim"]["tiles"] == [32, 64, 128, 256] and options["optim"]["default_recipe"] == "mixte"
+    assert options["optim"]["recipes"] == ["mixte", "mixte4", "fp32"] and options["optim"]["prune_targets"] == [96, 64]
+    assert options["optim"]["default_ddr_budget_mb"] == 256 and options["optim"]["default_bram_kib"] == 615
+    assert all({"checkpoint", "label", "group", "kind"} <= set(c) for c in options["optim"]["checkpoints"])
 
 
 def test_launch_train_un_seul_parametre_obligatoire(demo):
@@ -112,6 +115,11 @@ def test_les_erreurs_de_valeur_arrivent_a_l_agent(demo):
         tools["compare_encoders"]("3 x 3")
     with pytest.raises(gr.Error, match="checkpoint"):
         tools["launch_optim"]("serie", [], "jeu")
+    for recette in ("int8", "inconnue"):                      # int8 est retirée : refusée, pas acceptée en silence
+        with pytest.raises(gr.Error, match="recette"):
+            tools["launch_optim"]("serie", ["a.pt"], "jeu", recipes=[recette])
+        with pytest.raises(gr.Error, match="recette"):
+            tools["analyze_optim"](["a.pt"], recipes=[recette])
 
 
 # --- entraînement : launch_train, list_train_jobs, list_options["train"] ---------------------------------------

@@ -261,42 +261,83 @@ Le banc d'essai est décrit dans le [README](../README.md#banc-dessai-de-compres
 
 Sur la carte, la mémoire et le calcul sont comptés. Un modèle entraîné utilise des nombres à virgule, coûteux et volumineux. Cet onglet demande à l'outil **Aidge** de le préparer : il remplace ces nombres par de petits entiers là où c'est possible (on dit « quantifier »), vérifie ce que cela coûte en qualité, et produit le code à mettre sur la carte.
 
-L'onglet se lit de haut en bas, en cinq étapes numérotées. Les étapes 1 à 3 sont à gauche, l'analyse et le suivi (étape 4) à droite, la comparaison des variantes et le téléchargement du code (étape 5) en dessous. Le vocabulaire (quantifier, calibration, BRAM, BD-rate…) est expliqué dans la section repliée **Aide** en bas de l'onglet. Le bandeau en haut dit si le worker tourne, et prévient si Aidge manque sur la machine de l'interface.
+L'onglet se lit de haut en bas, en quatre étapes numérotées. À gauche, **1. Modèle** et **2. Action sur la branche** ; à droite, l'arbre de vos modèles, la carte de la branche choisie et le budget mémoire. En dessous, **3. Suivre les optimisations**, puis **4. Comparer les variantes** et le téléchargement du code. Le vocabulaire (quantifier, calibration, BRAM, BD-rate…) est expliqué dans la section repliée **Aide** en bas de l'onglet. Le bandeau en haut dit si le worker tourne, et prévient si Aidge manque sur la machine de l'interface.
 
-### Les recettes
+### Choisir un modèle et lire l'arbre
+
+- Dans **1. Modèle**, choisissez un modèle **fine-tuné** (celui que vous avez entraîné dans **1. Fine-tuner**). Les modèles élagués sont dans la même liste, et les anciens modèles Ballé 2017 sont en fin de liste.
+- L'**arbre des branches** montre ce qui découle de ce modèle. Chaque type a une forme et un texte, pas seulement une couleur :
+  - **PRÉ-ENTRAÎNÉ** (pastille grise) : le modèle de départ, celui de CompressAI ;
+  - **FP32** (cercle bleu) : votre modèle fine-tuné, sans quantification ;
+  - **ÉLAGUÉ** (carré orange) : une version plus petite de votre modèle, en attente ou après sa récupération ;
+  - **QUANTIFIÉ** (losange vert) : une variante quantifiée, qui se teste dans **3. Tester** et **4. Valider**.
+- Un petit badge **BRAM** indique si la variante tient dans la mémoire rapide du FPGA. Attention : à la tuile 64, il vaut **« non »** pour les variantes testées, y compris en N=64. C'est normal : la quantification réduit les poids, mais pas les valeurs intermédiaires du calcul, qui restent sur 4 octets.
+- Le menu **Branche sélectionnée** affiche le même arbre sous forme de liste. Choisir une branche change la carte et le budget.
+
+### Lire la carte et les jauges
+
+La **carte de la branche** compare la branche choisie à son parent. Deux jauges disent si elle tient sur la carte :
+
+- **DDR** : la place du modèle dans la mémoire de la carte, à savoir ses poids plus le pic. La carte PYNQ-Z2 a 512 Mo de DDR partagée ; le budget par défaut est **256 Mo**, réglable dans les **Réglages avancés**.
+- **BRAM** : la mémoire rapide intégrée au FPGA, **615 Kio** sur notre carte. Elle mesure le pic des calculs intermédiaires.
+
+Au-delà de 100 %, cela ne tient pas. Le tableau **Analyse et budget mémoire** détaille les mêmes chiffres pour plusieurs tailles de tuile.
+
+### Les actions
+
+Dans **2. Action sur la branche**, choisissez ce que vous voulez faire de la branche sélectionnée. Seuls les réglages de l'action choisie s'affichent.
+
+| Action | Ce qu'elle fait | Résultat attendu |
+| :- | :- | :- |
+| **Quantifier** | Calcule une variante, avec les recettes cochées | Une variante dans l'arbre, à tester dans **3. Tester** et **4. Valider** |
+| **Élaguer** | Retire des canaux du modèle (96 ou 64 canaux cachés) puis lance son entraînement de récupération | Un modèle élagué dans l'arbre, et un job dans **2. Suivre** |
+| **Exporter le paquet** | Écrit le fichier `paquet.zip` pour la carte | Le paquet à déposer dans le dépôt **aidge-board** |
+
+Les recettes proposées pour **Quantifier** :
 
 | Recette | Ce qu'elle fait | Résultat attendu |
 | :- | :- | :- |
-| **mixte** (conseillée, seule cochée par défaut) | Quantifie les grandes opérations de filtrage (les convolutions), et garde en nombres à virgule la partie de normalisation (la GDN) | Beaucoup moins de mémoire pour un coût de qualité faible |
+| **mixte** (conseillée, seule cochée par défaut) | Quantifie les convolutions en entiers 8 bits, et garde en nombres à virgule la partie de normalisation (la GDN) | Beaucoup moins de mémoire pour un coût de qualité faible |
+| **mixte INT4 simulé** | Même principe, avec des poids sur 4 bits, simulés | Mesure la qualité avec des entiers 4 bits. Le matériel 4 bits reste à valider |
 | **fp32** | Ne quantifie rien | Sert de point de comparaison : elle est **toujours calculée**, même décochée |
-| **int8** | Essaie de quantifier tout le modèle | Aujourd'hui, le verdict **SANS EFFET** s'affiche : Aidge ne sait pas encore quantifier la GDN. Ce n'est pas une panne de votre part |
 
 ### Pas à pas
 
-1. **Modèle à optimiser** : cochez un ou plusieurs modèles entraînés (le premier est coché d'office). Cochez plusieurs λ du même fine-tuning pour obtenir une courbe, au moins 4 pour un BD-rate. S'il n'y a aucun modèle, l'onglet vous renvoie vers **1. Fine-tuner**.
-2. **Recette** : gardez **mixte**. Choisissez les **images de calibration** : Aidge s'en sert pour régler les entiers, prenez des images proches de ce que verra le rover. Gardez la **taille de tuile** de 64 (conseillée) si vous n'avez pas de raison d'en changer : l'image est découpée en carrés de cette taille, traités un par un, et c'est ce qui limite la mémoire. Les **Réglages avancés** (écrêtage, quantification par canal, nombre de tuiles de calibration et d'images d'évaluation, génération et vérification du code, série indicative) ont des valeurs par défaut qui conviennent à un premier essai.
-3. **Analyser ou lancer** : donnez un **nom à la série** (il regroupe les λ en une courbe dans Tester, Valider et le BD-rate).
-   - **Analyser** : en quelques secondes, sans rien lancer ni enregistrer, la carte **Analyse** à droite dit si le premier modèle coché tiendra dans la mémoire du FPGA (✅ ou ❌), avec le détail des mémoires.
-   - **Lancer** : un job par modèle coché part dans la file, comme un entraînement. Un message confirme les numéros des jobs, et le premier est sélectionné tout de suite dans **4. Suivre les optimisations**, à droite. Comptez plusieurs minutes par modèle, davantage avec la compilation et les 24 images d'évaluation.
+1. **Modèle** : choisissez le modèle fine-tuné dans le menu. Son arbre et sa carte s'affichent à droite.
+2. **Action** : choisissez l'action, puis, pour **Quantifier**, gardez **mixte**. Choisissez les **images de calibration** : Aidge s'en sert pour régler les entiers, prenez des images proches de ce que verra le rover. Gardez la **taille de tuile** de 64 (conseillée) : l'image est découpée en carrés de cette taille, traités un par un, et c'est ce qui limite la mémoire. Les **Réglages avancés** (écrêtage, quantification par canal, mémoire disponible sur la carte, nombre de tuiles de calibration et d'images d'évaluation, génération et vérification du code, série indicative) ont des valeurs par défaut qui conviennent à un premier essai.
+3. **Lancer** : un seul bouton pour toutes les actions. Au-dessus, une **estimation instantanée** dit, avant de lancer, le poids et le pic mémoire de chaque recette face aux budgets. Le bouton **Analyser**, à côté, vérifie en quelques secondes les opérateurs avec Aidge, sans rien lancer ni enregistrer. Donnez un **nom à la série** (il regroupe les λ en une courbe dans Tester, Valider et le BD-rate). Une quantification part dans la file, comme un entraînement : comptez plusieurs minutes, davantage avec la compilation et les 24 images d'évaluation. Le premier job est sélectionné tout de suite dans **3. Suivre les optimisations**.
 
 Une fois le job terminé, la variante apparaît dans les onglets **3. Tester** et **4. Valider**, sous un nom qui commence par « Aidge ». Dans ces onglets, elle s'exécute toujours avec Aidge, quel que soit le moteur choisi : c'est plus lent, et c'est voulu.
 
-### Suivre une optimisation (étape 4)
+### Élaguer, puis attendre la récupération
 
-La carte **4. Suivre les optimisations**, à droite du formulaire, se rafraîchit toute seule toutes les 5 secondes. Comme pour un entraînement, vous pouvez fermer la page : l'optimisation continue dans le worker.
+Élaguer réduit le nombre de canaux cachés du modèle, de 128 à **96** ou **64**, pour le rendre plus léger. Sans correction, la qualité chute de 13 à 16 dB : il faut donc le réentraîner.
+
+1. Dans **2. Action**, choisissez **Élaguer**, puis la cible (96 ou 64), et cliquez sur **Lancer**.
+2. Le modèle élagué apparaît dans l'arbre, en carré orange.
+3. Le **job de récupération** part dans la file de l'onglet **2. Suivre**, pas dans l'onglet 5 : c'est un entraînement. Attendez qu'il soit terminé.
+4. Quand la récupération est terminée, vous pouvez quantifier ce nouveau modèle, puis exporter son paquet.
+
+Ne quantifiez pas un modèle élagué avant la fin de sa récupération : la qualité serait mauvaise.
+
+Une fois le job terminé, la variante apparaît dans les onglets **3. Tester** et **4. Valider**, sous un nom qui commence par « Aidge ». Dans ces onglets, elle s'exécute toujours avec Aidge, quel que soit le moteur choisi : c'est plus lent, et c'est voulu.
+
+### Suivre une optimisation (étape 3)
+
+La carte **3. Suivre les optimisations**, sous le formulaire, se rafraîchit toute seule toutes les 5 secondes. Elle ne liste que les optimisations : les entraînements, dont la récupération d'un modèle élagué, restent dans **2. Suivre**. Comme pour un entraînement, vous pouvez fermer la page : l'optimisation continue dans le worker.
 
 - **Le tableau** liste les optimisations, de la plus récente à la plus ancienne : statut, auteur, λ, tuile, recettes, progression, étape en cours (par exemple « mixte : export »), dates de création et de fin. Les statuts sont ceux des entraînements ([section 4](#les-statuts)).
 - **Le menu « Optimisation à examiner »** affiche le résumé du job choisi : réglages, étape en cours, et le verdict de chaque recette une fois le job terminé, puis le tableau de ses variantes. Si le job a produit du code, celui-ci est présélectionné dans **Télécharger le code**, plus bas. La section **Journal** contient les 50 dernières lignes du journal.
 - **Annuler** : ouvrez la section « Annuler cette optimisation », cochez « Je confirme l'annulation », puis cliquez sur **Annuler**. Un job en attente est annulé aussitôt ; un job en cours s'arrête à la fin de l'étape en cours, ce qui peut prendre quelques minutes pendant une compilation.
 - **Relancer** : disponible pour une optimisation En échec, Annulée ou Interrompue. Contrairement à un entraînement, elle **recommence depuis le début**.
 
-### Lire les résultats (étape 5)
+### Lire les résultats (étape 4)
 
-La carte **5. Comparer les variantes** reprend toutes les optimisations terminées, y compris celles lancées en ligne de commande (origine « ligne de commande »). Le tableau donne une ligne par variante :
+La carte **4. Comparer les variantes** reprend toutes les optimisations terminées, y compris celles lancées en ligne de commande (origine « ligne de commande »). Le tableau donne une ligne par variante :
 
 | Colonne | Signification |
 | :- | :- |
-| **verdict** | ✅ **utilisable** ; ⚠️ **SANS EFFET** (rien n'a été quantifié, normal pour int8) ; ❌ **ÉCHEC**, avec la raison |
+| **verdict** | ✅ **utilisable** ; ⚠️ **SANS EFFET** (rien n'a été quantifié : ce n'est plus proposé dans l'interface) ; ❌ **ÉCHEC**, avec la raison |
 | **mémoire de travail / BRAM (%)** | Mémoire nécessaire aux calculs, comparée à la mémoire rapide du FPGA (la BRAM, 615 Kio sur notre carte). Au-delà de 100 %, cela ne tient pas |
 | **poids dans le FPGA / BRAM (%)** | Place des poids qui restent dans le FPGA, la GDN étant calculée par le processeur |
 | **Δ débit (%)** | Écart de débit face à fp32 (« référence » sur la ligne fp32). +3 % : le fichier compressé est 3 % plus gros |
@@ -312,6 +353,9 @@ Une seule zone, **Télécharger le code**, sous les résultats : son menu regrou
 
 - **export C++ (zip)** : le code d'Aidge, à compiler pour le processeur de la carte ;
 - **fichier C pour LoCod** : un seul fichier `main.c`, pour la chaîne FPGA. Les convolutions y sont des accélérateurs, et la GDN reste sur le processeur.
+- **paquet (`paquet.zip`)** : ce qu'il faut pour la carte, à déposer dans le dépôt **aidge-board**. Il contient l'encodeur en FP32, les poids quantifiés (codes entiers et leurs échelles), un fichier `manifest.json` et, si elles existent, les versions C++ et LoCod. Il est produit par l'action **Exporter le paquet** de l'étape 2, sur une branche déjà calculée. La recette est choisie automatiquement : mixte INT4 si elle a réussi, sinon mixte, sinon fp32.
+
+Pour tester une variante avant d'exporter, ouvrez **3. Tester** (mesure sur vos images) puis **4. Valider** (comparaison à l'original). La variante y apparaît sous un nom qui commence par « Aidge ».
 
 Sans compilateur sur la machine, le code est quand même produit, mais non vérifié : la colonne **export C++** indique « produit, non vérifié (pas de g++) ».
 
@@ -328,7 +372,7 @@ Sans compilateur sur la machine, le code est quand même produit, mais non véri
 | Le navigateur n'affiche pas l'interface AIDGE | Voir [section 1](#1-démarrer-la-plateforme) : le port 7860 est occupé par un autre programme. |
 | Un message d'erreur s'affiche dans une fenêtre | Il explique en français ce qui manque (nom du run vide, split absent, jeu d'images absent, etc.). |
 | BPG n'apparaît pas dans les comparaisons | L'exécutable `bpgenc` n'est pas installé sur la machine. Avec Docker, l'image le contient. |
-| Une variante affiche SANS EFFET | C'est normal pour `int8` tant qu'Aidge ne sait pas quantifier la GDN : utilisez `mixte`. |
+| Une variante affiche SANS EFFET | Une ancienne tentative `int8`, encore lisible : elle n'a rien changé, car Aidge ne sait pas quantifier la GDN. Utilisez **mixte** ou **mixte INT4 simulé**. |
 | Une variante affiche ÉCHEC | Lisez la raison dans la colonne **verdict** ou au-dessus du tableau. Si le code généré diffère d'Aidge (« faux »), ne l'utilisez pas et transmettez le numéro du job à l'équipe. |
 | Le message « jeton Hugging Face manquant » s'affiche au téléchargement de Viveris | Le jeton n'est pas défini pour la plateforme. Suivez « Le jeu Viveris » dans la section 2, puis relancez la plateforme. |
 | Le message « Accès refusé au jeu Viveris » | Le jeton est invalide, ou son compte n'a pas le droit de lire le jeu. Demandez à l'équipe un jeton valide. |
