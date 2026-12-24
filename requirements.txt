@@ -38,7 +38,7 @@ gradio>=6.34.0
 # Serveur MCP de l'interface (actif par défaut, aidge_in_space/ui_mcp.py) et client de l'assistant (rag/mcp_tools.py,
 # qui utilise streamable_http_client, absent avant 1.24). Pas l'extra gradio[mcp] : il plafonne
 # pydantic à 2.12.5, alors que kubernetes (dépendance de chromadb) exige pydantic>=2.14.2
-mcp>=1.24,<2
+mcp>=2.4.0,<3
 pytest>=9.2.0
 
 # Assistant RAG (bulle de chat) : liste dans rag/requirements.txt (le Dockerfile la copie à côté de celle-ci)
