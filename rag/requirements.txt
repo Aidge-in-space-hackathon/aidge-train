@@ -9,4 +9,4 @@ fastembed>=0.10.0
 # Client du proxy LiteLLM ; < 3 : même version majeure que celle qu'impose le paquet litellm (tests de bascule)
 openai>=3.69.0,<4
 httpx>=0.29.0
-pyyaml>=6.0.4
+pyyaml>=6.0.5
