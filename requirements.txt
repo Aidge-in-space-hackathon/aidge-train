@@ -10,7 +10,7 @@ numpy>=1.26
 # Noyaux compilés du codeur arithmétique (aidge_in_space/entropy.py) ; sans numba, repli en Python pur
 numba==0.68.1
 pandas>=3.1.2
-pyyaml>=6.0.4
+pyyaml>=6.0.5
 # Téléchargement du jeu privé Viveris (aidge_in_space/viveris.py), avec la variable d'environnement HF_TOKEN
 huggingface_hub>=2.8.0
 
